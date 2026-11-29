@@ -29,7 +29,7 @@ public class RefreshTokenService implements RefreshTokenUseCase {
     private final UserMapper userMapper;
 
     @Override
-    @Transactional
+    @Transactional(noRollbackFor = UnauthorizedException.class)
     public AuthResponse execute(RefreshTokenRequest request) {
         log.info("Solicitud de renovación de token recibida");
 

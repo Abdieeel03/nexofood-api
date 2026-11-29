@@ -22,6 +22,9 @@ public class AuthRateLimitService {
     @Value("${app.security.rate-limit.capacity:10}")
     private int capacity = 10;
 
+    @Value("${app.security.rate-limit.refresh-capacity:120}")
+    private int refreshCapacity = 120;
+
     @Value("${app.security.rate-limit.refill-seconds:60}")
     private long refillSeconds = 60L;
 
@@ -30,6 +33,13 @@ public class AuthRateLimitService {
 
     public AuthRateLimitService(int capacity, long refillSeconds) {
         this.capacity = capacity;
+        this.refreshCapacity = capacity;
+        this.refillSeconds = refillSeconds;
+    }
+
+    public AuthRateLimitService(int capacity, int refreshCapacity, long refillSeconds) {
+        this.capacity = capacity;
+        this.refreshCapacity = refreshCapacity;
         this.refillSeconds = refillSeconds;
     }
 
@@ -45,13 +55,30 @@ public class AuthRateLimitService {
         buckets.clear();
     }
 
+    public int getCapacity() {
+        return capacity;
+    }
+
+    public int getRefreshCapacity() {
+        return refreshCapacity;
+    }
+
+    public long getRefillSeconds() {
+        return refillSeconds;
+    }
+
     private Bucket newBucket(String key) {
+        int bucketCapacity = isRefreshKey(key) ? refreshCapacity : capacity;
         Bandwidth limit = Bandwidth.builder()
-                .capacity(capacity)
-                .refillIntervally(capacity, Duration.ofSeconds(refillSeconds))
+                .capacity(bucketCapacity)
+                .refillIntervally(bucketCapacity, Duration.ofSeconds(refillSeconds))
                 .build();
         return Bucket.builder()
                 .addLimit(limit)
                 .build();
+    }
+
+    private boolean isRefreshKey(String key) {
+        return key != null && key.endsWith("/api/v1/auth/refresh");
     }
 }
