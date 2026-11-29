@@ -200,8 +200,6 @@ CREATE TABLE tenants (
     ruc                  VARCHAR(20),
     logo_url             TEXT,
     banner_url           TEXT,
-    storefront_style     VARCHAR(50)           NOT NULL DEFAULT 'MODERN'
-        CONSTRAINT chk_tenants_storefront_style CHECK (storefront_style IN ('MODERN', 'MINIMALIST', 'ENTERPRISE', 'CLASSIC')),
     phone                VARCHAR(20),
     address              TEXT,
     location             geometry(Point, 4326),

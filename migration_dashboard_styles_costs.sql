@@ -4,31 +4,13 @@
 -- Propósito:
 --   Aplicar sobre una base de datos existente (especialmente en entornos con
 --   spring.jpa.hibernate.ddl-auto=validate) los cambios de:
---   1. tenants.storefront_style (estilos predefinidos de storefront)
---   2. products.cost (costo unitario del producto)
---   3. order_items.unit_cost (snapshot histórico de costo al momento de la venta)
---   4. tenant_expenses (gastos operativos, no operativos e impuesto a la renta) + RLS
---   5. Índice compuesto en orders(tenant_id, status, created_at) para el dashboard
+--   1. products.cost (costo unitario del producto)
+--   2. order_items.unit_cost (snapshot histórico de costo al momento de la venta)
+--   3. tenant_expenses (gastos operativos, no operativos e impuesto a la renta) + RLS
+--   4. Índice compuesto en orders(tenant_id, status, created_at) para el dashboard
 -- ==============================================================================
 
--- 1. tenants.storefront_style
-ALTER TABLE tenants
-    ADD COLUMN IF NOT EXISTS storefront_style VARCHAR(50) NOT NULL DEFAULT 'MODERN';
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint
-        WHERE conname = 'chk_tenants_storefront_style'
-          AND conrelid = 'public.tenants'::regclass
-    ) THEN
-        ALTER TABLE tenants
-            ADD CONSTRAINT chk_tenants_storefront_style
-            CHECK (storefront_style IN ('MODERN', 'MINIMALIST', 'ENTERPRISE', 'CLASSIC'));
-    END IF;
-END $$;
-
--- 2. products.cost
+-- 1. products.cost
 ALTER TABLE products
     ADD COLUMN IF NOT EXISTS cost NUMERIC(10, 2) NOT NULL DEFAULT 0.00;
 
