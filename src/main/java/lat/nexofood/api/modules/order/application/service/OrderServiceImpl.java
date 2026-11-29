@@ -10,6 +10,7 @@ import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.response.PageResponse;
 import lat.nexofood.api.common.security.CurrentUserProvider;
 import lat.nexofood.api.common.security.TenantAccessService;
+import lat.nexofood.api.common.util.DeliveryFeeCalculator;
 import lat.nexofood.api.common.util.GeoUtils;
 import lat.nexofood.api.modules.catalog.application.service.ProductPricingService;
 import lat.nexofood.api.modules.catalog.application.service.ProductStockService;
@@ -95,6 +96,9 @@ public class OrderServiceImpl implements OrderService {
     private final PaymentRefundService paymentRefundService;
     private final SecurityAuditLogger securityAuditLogger;
     private final EtaProvider etaProvider;
+
+    @Autowired(required = false)
+    private DeliveryFeeCalculator deliveryFeeCalculator = new DeliveryFeeCalculator();
     private final DeliveryTrackingService deliveryTrackingService;
     private final NotificationService notificationService;
     private final PaymentRepository paymentRepository;
@@ -543,6 +547,16 @@ public class OrderServiceImpl implements OrderService {
         UUID tenantId = tenant.getId();
         DeliveryType deliveryType = request.deliveryType() != null ? request.deliveryType() : DeliveryType.DELIVERY;
 
+        if (deliveryType == DeliveryType.DELIVERY && Boolean.FALSE.equals(tenant.getDeliveryEnabled())) {
+            throw new BadRequestException("El servicio de delivery no está habilitado para este restaurante.");
+        }
+        if (deliveryType == DeliveryType.TAKEAWAY && Boolean.FALSE.equals(tenant.getTakeawayEnabled())) {
+            throw new BadRequestException("El retiro en tienda (Takeaway) no está habilitado para este restaurante.");
+        }
+        if (deliveryType == DeliveryType.DINE_IN && Boolean.FALSE.equals(tenant.getDineInEnabled())) {
+            throw new BadRequestException("El consumo en local (Dine-in) no está habilitado para este restaurante.");
+        }
+
         UUID customerUserId = resolveCustomerUserId(customer);
 
         CustomerAddress address = null;
@@ -597,7 +611,19 @@ public class OrderServiceImpl implements OrderService {
                     ));
                 }
             }
-            if (tenant.getDefaultDeliveryFee() != null) {
+            if (tenant.getLocation() != null && resolvedDeliveryLocation != null) {
+                EtaEstimate estimate = etaProvider.estimateFromStoreToCustomer(
+                        tenant.getLocation(),
+                        resolvedDeliveryLocation
+                );
+                DeliveryFeeCalculator calculator = deliveryFeeCalculator != null
+                        ? deliveryFeeCalculator
+                        : new DeliveryFeeCalculator();
+                deliveryFee = calculator.calculateFee(
+                        tenant.getDefaultDeliveryFee(),
+                        estimate.estimatedRouteDistanceKm()
+                );
+            } else if (tenant.getDefaultDeliveryFee() != null) {
                 deliveryFee = tenant.getDefaultDeliveryFee().setScale(2, RoundingMode.HALF_UP);
             }
             resolvedLatitude = GeoUtils.getLatitude(resolvedDeliveryLocation);

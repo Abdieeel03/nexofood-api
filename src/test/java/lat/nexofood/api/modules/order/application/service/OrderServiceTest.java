@@ -289,7 +289,7 @@ class OrderServiceTest {
         CheckoutPaymentResponse checkoutResp = checkoutService.createFromCart("burger-bros", request);
 
         assertEquals(paymentId, checkoutResp.paymentId());
-        assertEquals(new BigDecimal("65.50"), checkoutResp.amount());
+        assertEquals(new BigDecimal("66.09"), checkoutResp.amount());
         assertNotNull(capturedDraft[0]);
 
         // El carrito no se vacía aún durante el checkout (se vacía al aprobarse el pago)
@@ -301,7 +301,7 @@ class OrderServiceTest {
                 .tenant(tenant)
                 .customerId(customerUser.getId())
                 .status(PaymentStatus.APPROVED)
-                .amount(new BigDecimal("65.50"))
+                .amount(new BigDecimal("66.09"))
                 .checkoutSnapshot(capturedDraft[0])
                 .build();
         when(tenantCustomerRepository.findById(new TenantCustomerId(tenant.getId(), customerUser.getId())))
@@ -316,8 +316,8 @@ class OrderServiceTest {
         assertEquals("Av. Pardo 450, Miraflores", response.deliveryAddress());
         assertEquals(new BigDecimal("50.00"), response.subtotal());
         assertEquals(new BigDecimal("9.00"), response.taxTotal());
-        assertEquals(new BigDecimal("6.50"), response.deliveryFee());
-        assertEquals(new BigDecimal("65.50"), response.total());
+        assertEquals(new BigDecimal("7.09"), response.deliveryFee());
+        assertEquals(new BigDecimal("66.09"), response.total());
         assertEquals("Tocar intercomunicador 101", response.notes());
         assertEquals(9, burger.getStock());
     }

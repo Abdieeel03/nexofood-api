@@ -277,7 +277,7 @@ class DeliveryTrackingServiceTest {
                 "burger-bros", -12.1040, -77.0315
         );
         assertTrue(inside.withinCoverage());
-        assertEquals(new BigDecimal("6.50"), inside.deliveryFee());
+        assertEquals(new BigDecimal("9.98"), inside.deliveryFee());
         assertNotNull(inside.estimatedDeliveryMinutes());
         assertTrue(inside.message().contains("Tu pedido estará en tu casa en ~"));
 

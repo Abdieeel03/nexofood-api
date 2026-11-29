@@ -6,6 +6,7 @@ import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.exception.UnauthorizedException;
 import lat.nexofood.api.common.security.CurrentUserProvider;
 import lat.nexofood.api.common.security.TenantAccessService;
+import lat.nexofood.api.common.util.DeliveryFeeCalculator;
 import lat.nexofood.api.common.util.GeoUtils;
 import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.order.domain.DeliveryType;
@@ -53,6 +54,9 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
     private final OrderRepository orderRepository;
     private final TenantRepository tenantRepository;
     private final EtaProvider etaProvider;
+
+    @Autowired(required = false)
+    private DeliveryFeeCalculator deliveryFeeCalculator = new DeliveryFeeCalculator();
     private final TrackingProperties properties;
     private final DeliveryTrackingMapper trackingMapper;
     private final CurrentUserProvider currentUserProvider;
@@ -388,20 +392,30 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
 
         EtaEstimate estimate = etaProvider.estimateFromStoreToCustomer(tenant.getLocation(), customerPoint);
         BigDecimal maxRadius = tenant.getDeliveryRadiusKm();
-        boolean withinCoverage = maxRadius == null
-                || estimate.straightDistanceKm().compareTo(maxRadius) <= 0;
+        boolean deliveryEnabled = !Boolean.FALSE.equals(tenant.getDeliveryEnabled());
+        boolean withinCoverage = deliveryEnabled
+                && (maxRadius == null || estimate.straightDistanceKm().compareTo(maxRadius) <= 0);
 
-        BigDecimal deliveryFee = tenant.getDefaultDeliveryFee() != null
-                ? tenant.getDefaultDeliveryFee().setScale(2, RoundingMode.HALF_UP)
-                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        DeliveryFeeCalculator calculator = deliveryFeeCalculator != null
+                ? deliveryFeeCalculator
+                : new DeliveryFeeCalculator();
+        BigDecimal deliveryFee = calculator.calculateFee(
+                tenant.getDefaultDeliveryFee(),
+                estimate.estimatedRouteDistanceKm()
+        );
 
-        String message = withinCoverage
-                ? estimate.message()
-                : String.format(
-                        "Tu ubicación está fuera de la zona de cobertura del restaurante (%.2f km > %.2f km máx.)",
-                        estimate.straightDistanceKm(),
-                        maxRadius
-                );
+        String message;
+        if (!deliveryEnabled) {
+            message = "El servicio de delivery no está habilitado para este restaurante";
+        } else if (withinCoverage) {
+            message = estimate.message();
+        } else {
+            message = String.format(
+                    "Tu ubicación está fuera de la zona de cobertura del restaurante (%.2f km > %.2f km máx.)",
+                    estimate.straightDistanceKm(),
+                    maxRadius
+            );
+        }
 
         return DeliveryEstimateResponse.builder()
                 .tenantId(tenant.getId())
