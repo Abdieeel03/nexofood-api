@@ -37,6 +37,8 @@ import lat.nexofood.api.modules.order.web.mapper.OrderItemMapper;
 import lat.nexofood.api.modules.order.web.mapper.OrderMapper;
 import lat.nexofood.api.modules.payment.application.service.PaymentRefundService;
 import lat.nexofood.api.modules.payment.domain.Payment;
+import lat.nexofood.api.modules.payment.domain.PaymentStatus;
+import lat.nexofood.api.modules.payment.infrastructure.repository.PaymentRepository;
 import lat.nexofood.api.modules.store.application.service.customer.CurrentCustomerResolver;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantCustomer;
@@ -95,6 +97,7 @@ public class OrderServiceImpl implements OrderService {
     private final EtaProvider etaProvider;
     private final DeliveryTrackingService deliveryTrackingService;
     private final NotificationService notificationService;
+    private final PaymentRepository paymentRepository;
 
     @Autowired
     public OrderServiceImpl(
@@ -119,7 +122,8 @@ public class OrderServiceImpl implements OrderService {
             @Autowired(required = false) SecurityAuditLogger securityAuditLogger,
             @Autowired(required = false) EtaProvider etaProvider,
             @Autowired(required = false) DeliveryTrackingService deliveryTrackingService,
-            @Autowired(required = false) NotificationService notificationService
+            @Autowired(required = false) NotificationService notificationService,
+            @Autowired(required = false) PaymentRepository paymentRepository
     ) {
         this.orderRepository = orderRepository;
         this.productRepository = productRepository;
@@ -145,6 +149,58 @@ public class OrderServiceImpl implements OrderService {
         this.etaProvider = etaProvider != null ? etaProvider : new HaversineEtaProvider();
         this.deliveryTrackingService = deliveryTrackingService;
         this.notificationService = notificationService;
+        this.paymentRepository = paymentRepository;
+    }
+
+    public OrderServiceImpl(
+            OrderRepository orderRepository,
+            ProductRepository productRepository,
+            TenantRepository tenantRepository,
+            TenantCustomerRepository tenantCustomerRepository,
+            TenantMemberRepository tenantMemberRepository,
+            CustomerAddressRepository customerAddressRepository,
+            ProductPricingService pricingService,
+            TaxCalculationService taxCalculationService,
+            OrderMapper orderMapper,
+            OrderItemMapper orderItemMapper,
+            CurrentCustomerResolver currentCustomerResolver,
+            SubscriptionGuard subscriptionGuard,
+            OrderStateMachine orderStateMachine,
+            PaymentGuard paymentGuard,
+            TenantAccessService tenantAccessService,
+            CurrentUserProvider currentUserProvider,
+            ProductStockService productStockService,
+            PaymentRefundService paymentRefundService,
+            SecurityAuditLogger securityAuditLogger,
+            EtaProvider etaProvider,
+            DeliveryTrackingService deliveryTrackingService,
+            NotificationService notificationService
+    ) {
+        this(
+                orderRepository,
+                productRepository,
+                tenantRepository,
+                tenantCustomerRepository,
+                tenantMemberRepository,
+                customerAddressRepository,
+                pricingService,
+                taxCalculationService,
+                orderMapper,
+                orderItemMapper,
+                currentCustomerResolver,
+                subscriptionGuard,
+                orderStateMachine,
+                paymentGuard,
+                tenantAccessService,
+                currentUserProvider,
+                productStockService,
+                paymentRefundService,
+                securityAuditLogger,
+                etaProvider,
+                deliveryTrackingService,
+                notificationService,
+                null
+        );
     }
 
     public OrderServiceImpl(
@@ -573,11 +629,13 @@ public class OrderServiceImpl implements OrderService {
 
             int itemQty = itemRequest.quantity() != null ? itemRequest.quantity() : 0;
             int totalRequestedForProduct = requestedQuantitiesByProduct.merge(product.getId(), itemQty, Integer::sum);
-            if (!product.hasSufficientStock(totalRequestedForProduct)) {
-                int availableStock = product.getStock() != null ? product.getStock() : 0;
+            int availableStock = product.getStock() != null ? product.getStock() : 0;
+            int effectiveAvailableStock = availableStock
+                    + resolveReservedPendingQuantityBySameCustomer(tenantId, customerUserId, product.getId());
+            if (totalRequestedForProduct <= 0 || effectiveAvailableStock < totalRequestedForProduct) {
                 throw new BadRequestException(
                         "Stock insuficiente para el producto '" + product.getName() + "'. Disponible: "
-                                + availableStock + ", solicitado: " + totalRequestedForProduct + "."
+                                + effectiveAvailableStock + ", solicitado: " + totalRequestedForProduct + "."
                 );
             }
 
@@ -634,6 +692,17 @@ public class OrderServiceImpl implements OrderService {
     @Override
     @Transactional
     public Order persistFromDraft(OrderDraft draft, Tenant tenant, TenantCustomer customer) {
+        return persistFromDraft(draft, tenant, customer, false);
+    }
+
+    @Override
+    @Transactional
+    public Order persistFromDraft(
+            OrderDraft draft,
+            Tenant tenant,
+            TenantCustomer customer,
+            boolean skipStockConsumption
+    ) {
         if (draft == null) {
             throw new BadRequestException("El borrador del pedido (draft) es obligatorio");
         }
@@ -681,7 +750,9 @@ public class OrderServiceImpl implements OrderService {
                     quantitiesByProduct.merge(draftItem.productId(), draftItem.quantity(), Integer::sum);
                 }
             }
-            consumeStockForDraft(tenantId, quantitiesByProduct);
+            if (!skipStockConsumption) {
+                consumeStockForDraft(tenantId, quantitiesByProduct);
+            }
 
             for (OrderDraftItem draftItem : draft.items()) {
                 Product product = draftItem.productId() != null
@@ -766,7 +837,8 @@ public class OrderServiceImpl implements OrderService {
             throw new BadRequestException("El monto del pago no coincide con el total del snapshot del pedido");
         }
 
-        return persistFromDraft(draft, tenant, customer);
+        boolean skipStockConsumption = Boolean.TRUE.equals(payment.getStockReserved());
+        return persistFromDraft(draft, tenant, customer, skipStockConsumption);
     }
 
     @Override
@@ -953,6 +1025,12 @@ public class OrderServiceImpl implements OrderService {
 
         OrderStatus previousStatus = order.getStatus();
         orderStateMachine.validateTransition(order, newStatus, staffRole, isSuperAdmin, actorUserId);
+
+        if (newStatus == OrderStatus.EN_CAMINO
+                && order.getDeliveryType() == DeliveryType.DELIVERY
+                && order.getDeliveryStaff() == null) {
+            throw new BadRequestException("No se puede pasar a estado 'En camino' sin haber asignado un repartidor.");
+        }
 
         if (newStatus == OrderStatus.EN_PREPARACION && paymentGuard != null) {
             paymentGuard.assertCanMoveToPreparation(order);
@@ -1204,6 +1282,39 @@ public class OrderServiceImpl implements OrderService {
         if (subscriptionGuard != null) {
             subscriptionGuard.assertActive(tenant.getId());
         }
+    }
+
+    private int resolveReservedPendingQuantityBySameCustomer(
+            UUID tenantId,
+            UUID customerUserId,
+            UUID productId
+    ) {
+        if (paymentRepository == null || tenantId == null || customerUserId == null || productId == null) {
+            return 0;
+        }
+        List<Payment> pendingPayments = paymentRepository.findAllByTenantIdAndCustomerIdAndStatusIn(
+                tenantId,
+                customerUserId,
+                List.of(PaymentStatus.PENDING)
+        );
+        if (pendingPayments == null || pendingPayments.isEmpty()) {
+            return 0;
+        }
+        int reserved = 0;
+        for (Payment pending : pendingPayments) {
+            if (!Boolean.TRUE.equals(pending.getStockReserved())
+                    || pending.getOrder() != null
+                    || pending.getCheckoutSnapshot() == null
+                    || pending.getCheckoutSnapshot().items() == null) {
+                continue;
+            }
+            for (OrderDraftItem item : pending.getCheckoutSnapshot().items()) {
+                if (item != null && productId.equals(item.productId()) && item.quantity() != null && item.quantity() > 0) {
+                    reserved += item.quantity();
+                }
+            }
+        }
+        return reserved;
     }
 
     private void consumeStockForDraft(UUID tenantId, Map<UUID, Integer> quantitiesByProduct) {

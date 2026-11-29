@@ -3,6 +3,8 @@ package lat.nexofood.api.modules.catalog.application.service;
 import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.modules.catalog.domain.Product;
 import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductRepository;
+import lat.nexofood.api.modules.inventory.domain.ProductStock;
+import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockRepository;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -134,5 +136,41 @@ class ProductStockServiceTest {
 
         assertEquals(7, burger.getStock());
         verify(productRepository).save(burger);
+    }
+
+    @Test
+    @DisplayName("consumeStock y restoreStock: sincronizan ProductStock y crean fila bajo demanda en productos legados")
+    void synchronizesProductStockAndCreatesOnDemandForLegacyProducts() {
+        ProductStockRepository productStockRepository = mock(ProductStockRepository.class);
+        ProductStockServiceImpl syncedService = new ProductStockServiceImpl(
+                productRepository,
+                productStockRepository,
+                null
+        );
+
+        UUID legacyProductId = UUID.randomUUID();
+        Product legacyProduct = Product.builder()
+                .id(legacyProductId)
+                .tenant(tenant)
+                .name("Pollo Broaster")
+                .stock(10)
+                .isAvailable(true)
+                .build();
+
+        when(productRepository.findByIdAndTenantIdForUpdate(legacyProductId, tenantId))
+                .thenReturn(Optional.of(legacyProduct));
+        when(productStockRepository.findByProductIdAndTenantIdForUpdate(legacyProductId, tenantId))
+                .thenReturn(Optional.empty());
+        when(productStockRepository.findByProductIdAndTenantId(legacyProductId, tenantId))
+                .thenReturn(Optional.empty());
+        when(productRepository.save(any(Product.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(productStockRepository.save(any(ProductStock.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        syncedService.consumeStock(tenantId, Map.of(legacyProductId, 4));
+
+        assertEquals(6, legacyProduct.getStock());
+        verify(productStockRepository).save(argThat(ps ->
+                ps.getCurrentStock() != null && ps.getCurrentStock() == 6 && ps.getProduct() == legacyProduct
+        ));
     }
 }

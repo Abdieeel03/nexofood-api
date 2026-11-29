@@ -26,6 +26,15 @@ public interface OrderService {
 
     Order persistFromDraft(OrderDraft draft, Tenant tenant, TenantCustomer customer);
 
+    default Order persistFromDraft(
+            OrderDraft draft,
+            Tenant tenant,
+            TenantCustomer customer,
+            boolean skipStockConsumption
+    ) {
+        return persistFromDraft(draft, tenant, customer);
+    }
+
     Order createEntityFromApprovedPayment(Payment payment);
 
     OrderResponse createFromApprovedPayment(Payment payment);
