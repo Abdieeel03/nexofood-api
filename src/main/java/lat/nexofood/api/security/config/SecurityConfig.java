@@ -155,6 +155,13 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/v1/mercadopago/oauth/callback").permitAll()
                         // Notifications SSE: autenticación validada en servicio mediante Bearer JWT o ticket temporal de un solo uso
                         .requestMatchers(HttpMethod.GET, "/api/v1/notifications/stream").permitAll()
+                        // Tracking: webhook autenticado por X-Tracking-Secret o Bearer JWT, y streams SSE autenticados por ticket temporal o Bearer JWT
+                        .requestMatchers(HttpMethod.POST, "/api/v1/webhooks/tracking/**").permitAll()
+                        .requestMatchers(
+                                HttpMethod.GET,
+                                "/api/v1/tenants/*/tracking/stream",
+                                "/api/v1/store/*/orders/*/tracking/stream"
+                        ).permitAll()
                         .anyRequest().authenticated()
                 );
 

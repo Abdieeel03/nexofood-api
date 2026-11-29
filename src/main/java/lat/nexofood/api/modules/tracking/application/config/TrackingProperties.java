@@ -27,7 +27,7 @@ public class TrackingProperties {
     private int minEtaMinutes = 2;
 
     /** Intervalo mínimo permitido entre pings consecutivos del repartidor (segundos). */
-    private int minPingIntervalSeconds = 5;
+    private int minPingIntervalSeconds = 1;
 
     /** Intervalo sugerido al frontend del cliente para consultar la posición (segundos). */
     private int pollIntervalSeconds = 15;
