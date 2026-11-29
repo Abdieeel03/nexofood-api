@@ -99,12 +99,21 @@ app:
     pickup-buffer-minutes: ${TRACKING_PICKUP_BUFFER_MINUTES:3}
     dropoff-buffer-minutes: ${TRACKING_DROPOFF_BUFFER_MINUTES:2}
     min-eta-minutes: ${TRACKING_MIN_ETA_MINUTES:2}
-    min-ping-interval-seconds: ${TRACKING_MIN_PING_INTERVAL_SECONDS:5}
+    min-ping-interval-seconds: ${TRACKING_MIN_PING_INTERVAL_SECONDS:1}
     poll-interval-seconds: ${TRACKING_POLL_INTERVAL_SECONDS:15}
     stale-after-seconds: ${TRACKING_STALE_AFTER_SECONDS:60}
     max-plausible-speed-kmh: ${TRACKING_MAX_PLAUSIBLE_SPEED_KMH:150.0}
     history-retention-days: ${TRACKING_HISTORY_RETENTION_DAYS:7}
     cleanup-cron: ${TRACKING_CLEANUP_CRON:0 30 3 * * *}
+    webhook:
+      secret: ${TRACKING_WEBHOOK_SECRET:dev-tracking-webhook-secret}
+    sse:
+      timeout-ms: ${TRACKING_SSE_TIMEOUT_MS:1800000}
+      heartbeat-interval-ms: ${TRACKING_SSE_HEARTBEAT_INTERVAL_MS:25000}
+      ticket-ttl-seconds: ${TRACKING_SSE_TICKET_TTL_SECONDS:30}
+      ticket-cleanup-interval-ms: ${TRACKING_SSE_TICKET_CLEANUP_INTERVAL_MS:60000}
+      max-connections-per-tenant: ${TRACKING_SSE_MAX_CONNECTIONS_PER_TENANT:10}
+      max-connections-per-order: ${TRACKING_SSE_MAX_CONNECTIONS_PER_ORDER:5}
   delivery:
     price-per-km: ${DELIVERY_PRICE_PER_KM:1.50}
   store:

@@ -137,7 +137,6 @@ class DeliveryTrackingServiceTest {
     void updateDriverLocationSavesPingAndRecalculatesEta() {
         when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
         when(currentUserProvider.getCurrentUserId()).thenReturn(driverUser.getId());
-        when(tenantAccessService.isSuperAdmin()).thenReturn(false);
         when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
                 .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
         when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
@@ -189,7 +188,6 @@ class DeliveryTrackingServiceTest {
 
         when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
         when(currentUserProvider.getCurrentUserId()).thenReturn(driverUser.getId());
-        when(tenantAccessService.isSuperAdmin()).thenReturn(false);
         when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
                 .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
         when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
@@ -214,7 +212,6 @@ class DeliveryTrackingServiceTest {
     void updateDriverLocationRejectsOtherDriverOrInvalidStatus() {
         when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
         when(currentUserProvider.getCurrentUserId()).thenReturn(UUID.randomUUID()); // otro repartidor
-        when(tenantAccessService.isSuperAdmin()).thenReturn(false);
         when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
                 .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
 
@@ -308,7 +305,6 @@ class DeliveryTrackingServiceTest {
                 .build();
 
         when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
-        when(tenantAccessService.isSuperAdmin()).thenReturn(false);
         when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
                 .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
 
