@@ -105,6 +105,8 @@ app:
     max-plausible-speed-kmh: ${TRACKING_MAX_PLAUSIBLE_SPEED_KMH:150.0}
     history-retention-days: ${TRACKING_HISTORY_RETENTION_DAYS:7}
     cleanup-cron: ${TRACKING_CLEANUP_CRON:0 30 3 * * *}
+  delivery:
+    price-per-km: ${DELIVERY_PRICE_PER_KM:1.50}
   store:
     schedule-cron: ${STORE_SCHEDULE_CRON:0 * * * * *}
   orders:

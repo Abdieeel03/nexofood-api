@@ -54,5 +54,11 @@ public record TenantCreateRequest(
 
         LocalTime openingTime,
 
-        LocalTime closingTime
+        LocalTime closingTime,
+
+        Boolean deliveryEnabled,
+
+        Boolean takeawayEnabled,
+
+        Boolean dineInEnabled
 ) {}

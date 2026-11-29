@@ -80,6 +80,14 @@ public class CreateTenantService implements CreateTenantUseCase {
             throw new ResourceConflictException("El usuario ya es propietario de un restaurante");
         }
 
+        boolean deliveryEnabled = request.deliveryEnabled() == null || Boolean.TRUE.equals(request.deliveryEnabled());
+        boolean takeawayEnabled = request.takeawayEnabled() == null || Boolean.TRUE.equals(request.takeawayEnabled());
+        boolean dineInEnabled = request.dineInEnabled() == null || Boolean.TRUE.equals(request.dineInEnabled());
+        if (!deliveryEnabled && !takeawayEnabled && !dineInEnabled) {
+            throw new BadRequestException(
+                    "Debe habilitar al menos una modalidad de atención (delivery, para llevar o consumo en local).");
+        }
+
         Tenant tenant = tenantMapper.toEntity(request, subscription, owner);
         Tenant savedTenant = tenantRepository.save(tenant);
 

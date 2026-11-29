@@ -38,8 +38,8 @@ class TenantAccessServiceTest {
     private TenantAccessService tenantAccessService;
 
     @Test
-    @DisplayName("SUPERADMIN tiene acceso total en isMember, isOwner y hasAnyRole")
-    void superAdminHasFullAccess() {
+    @DisplayName("SUPERADMIN no tiene acceso de backoffice de tenant si no es owner ni miembro")
+    void superAdminDoesNotHaveTenantBackofficeAccess() {
         UUID tenantId = UUID.randomUUID();
         User superAdmin = User.builder()
                 .id(UUID.randomUUID())
@@ -49,9 +49,9 @@ class TenantAccessServiceTest {
 
         when(currentUserProvider.getCurrentUser()).thenReturn(superAdmin);
 
-        assertTrue(tenantAccessService.isMember(tenantId));
-        assertTrue(tenantAccessService.isOwner(tenantId));
-        assertTrue(tenantAccessService.hasAnyRole(tenantId, TenantStaffRole.ADMIN));
+        assertFalse(tenantAccessService.isMember(tenantId));
+        assertFalse(tenantAccessService.isOwner(tenantId));
+        assertFalse(tenantAccessService.hasAnyRole(tenantId, TenantStaffRole.ADMIN));
     }
 
     @Test

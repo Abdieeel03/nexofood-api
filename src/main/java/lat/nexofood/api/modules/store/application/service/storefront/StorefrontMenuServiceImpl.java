@@ -26,6 +26,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
@@ -130,6 +131,9 @@ public class StorefrontMenuServiceImpl implements StorefrontMenuService {
                 .openingTime(tenant.getOpeningTime())
                 .closingTime(tenant.getClosingTime())
                 .isOpen(effectiveIsOpen)
+                .deliveryEnabled(!Boolean.FALSE.equals(tenant.getDeliveryEnabled()))
+                .takeawayEnabled(!Boolean.FALSE.equals(tenant.getTakeawayEnabled()))
+                .dineInEnabled(!Boolean.FALSE.equals(tenant.getDineInEnabled()))
                 .categories(categoryResponses)
                 .uncategorizedProducts(uncategorized)
                 .build();
@@ -230,6 +234,13 @@ public class StorefrontMenuServiceImpl implements StorefrontMenuService {
         if (effectiveRule != null && !Boolean.TRUE.equals(effectiveRule.getIsBase())) {
             activePromotionName = effectiveRule.getName();
             discountPercentage = effectiveRule.getDiscountPercentage();
+            if (discountPercentage == null
+                    && basePrice != null && basePrice.compareTo(BigDecimal.ZERO) > 0
+                    && currentPrice != null && currentPrice.compareTo(basePrice) < 0) {
+                discountPercentage = basePrice.subtract(currentPrice)
+                        .multiply(new BigDecimal("100"))
+                        .divide(basePrice, 2, RoundingMode.HALF_UP);
+            }
         }
 
         Tax tax = product.getTax();

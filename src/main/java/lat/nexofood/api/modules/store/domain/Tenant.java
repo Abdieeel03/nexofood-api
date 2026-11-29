@@ -126,6 +126,18 @@ public class Tenant extends BaseEntity {
     @Builder.Default
     private Boolean isOpen = true;
 
+    @Column(name = "delivery_enabled", nullable = false)
+    @Builder.Default
+    private Boolean deliveryEnabled = true;
+
+    @Column(name = "takeaway_enabled", nullable = false)
+    @Builder.Default
+    private Boolean takeawayEnabled = true;
+
+    @Column(name = "dine_in_enabled", nullable = false)
+    @Builder.Default
+    private Boolean dineInEnabled = true;
+
     public boolean isMercadoPagoConnected() {
         return mpAccessToken != null && !mpAccessToken.isBlank();
     }

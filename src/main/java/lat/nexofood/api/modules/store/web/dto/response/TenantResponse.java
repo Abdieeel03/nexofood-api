@@ -31,6 +31,9 @@ public record TenantResponse(
         LocalTime openingTime,
         LocalTime closingTime,
         Boolean isOpen,
+        Boolean deliveryEnabled,
+        Boolean takeawayEnabled,
+        Boolean dineInEnabled,
         OffsetDateTime createdAt,
         OffsetDateTime updatedAt
 ) {}

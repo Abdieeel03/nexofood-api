@@ -41,6 +41,9 @@ public class TenantMapper {
                 .openingTime(tenant.getOpeningTime())
                 .closingTime(tenant.getClosingTime())
                 .isOpen(resolveEffectiveIsOpen(tenant))
+                .deliveryEnabled(!Boolean.FALSE.equals(tenant.getDeliveryEnabled()))
+                .takeawayEnabled(!Boolean.FALSE.equals(tenant.getTakeawayEnabled()))
+                .dineInEnabled(!Boolean.FALSE.equals(tenant.getDineInEnabled()))
                 .createdAt(tenant.getCreatedAt())
                 .updatedAt(tenant.getUpdatedAt())
                 .build();
@@ -71,6 +74,9 @@ public class TenantMapper {
                 .defaultDeliveryFee(request.defaultDeliveryFee() != null ? request.defaultDeliveryFee() : BigDecimal.ZERO)
                 .openingTime(request.openingTime())
                 .closingTime(request.closingTime())
+                .deliveryEnabled(request.deliveryEnabled() != null ? request.deliveryEnabled() : true)
+                .takeawayEnabled(request.takeawayEnabled() != null ? request.takeawayEnabled() : true)
+                .dineInEnabled(request.dineInEnabled() != null ? request.dineInEnabled() : true)
                 .build();
         tenant.syncOpenStatusWithSchedule(LocalTime.now());
         return tenant;

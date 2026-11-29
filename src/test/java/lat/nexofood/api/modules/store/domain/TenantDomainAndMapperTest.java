@@ -1,5 +1,6 @@
 package lat.nexofood.api.modules.store.domain;
 
+import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.store.application.service.tenant.UpdateTenantService;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
@@ -20,6 +21,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
@@ -124,5 +126,33 @@ class TenantDomainAndMapperTest {
         assertEquals(LocalTime.of(0, 0), updated.openingTime());
         assertEquals(LocalTime.of(0, 0), updated.closingTime());
         assertTrue(updated.isOpen());
+        assertTrue(updated.deliveryEnabled());
+        assertTrue(updated.takeawayEnabled());
+        assertTrue(updated.dineInEnabled());
+    }
+
+    @Test
+    @DisplayName("UpdateTenantService exige al menos una modalidad de atención habilitada")
+    void updateTenantServiceRequiresAtLeastOneModality() {
+        UUID tenantId = UUID.randomUUID();
+        Tenant tenant = Tenant.builder()
+                .id(tenantId)
+                .name("Chifa Nexo")
+                .slug("chifa-nexo")
+                .deliveryEnabled(true)
+                .takeawayEnabled(true)
+                .dineInEnabled(true)
+                .build();
+
+        when(tenantRepository.findById(tenantId)).thenReturn(Optional.of(tenant));
+
+        UpdateTenantService updateTenantService = new UpdateTenantService(tenantRepository, tenantMapper);
+        TenantUpdateRequest invalidRequest = TenantUpdateRequest.builder()
+                .deliveryEnabled(false)
+                .takeawayEnabled(false)
+                .dineInEnabled(false)
+                .build();
+
+        assertThrows(BadRequestException.class, () -> updateTenantService.execute(tenantId, invalidRequest));
     }
 }
