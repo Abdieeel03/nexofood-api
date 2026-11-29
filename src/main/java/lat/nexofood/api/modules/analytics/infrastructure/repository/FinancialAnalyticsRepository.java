@@ -46,9 +46,31 @@ public interface FinancialAnalyticsRepository extends JpaRepository<Order, UUID>
     );
 
     @Query("""
+            SELECT COALESCE(SUM(pse.totalCost), 0)
+            FROM ProductStockEntry pse
+            WHERE pse.tenant.id = :tenantId
+              AND pse.createdAt >= :fromDateTime
+              AND pse.createdAt < :toDateTimeExclusive
+            """)
+    BigDecimal sumStockEntriesTotalCost(
+            @Param("tenantId") UUID tenantId,
+            @Param("fromDateTime") OffsetDateTime fromDateTime,
+            @Param("toDateTimeExclusive") OffsetDateTime toDateTimeExclusive
+    );
+
+    @Query("""
             SELECT
                 COALESCE(SUM(oi.quantity), 0) AS unitsSold,
-                COALESCE(SUM(oi.unitCost * oi.quantity), 0) AS costOfGoodsSold
+                COALESCE(SUM(
+                    CASE
+                        WHEN oi.product IS NULL OR NOT EXISTS (
+                            SELECT 1 FROM ProductStockEntry pse
+                            WHERE pse.product.id = oi.product.id
+                              AND pse.tenant.id = :tenantId
+                        ) THEN (oi.unitCost * oi.quantity)
+                        ELSE 0
+                    END
+                ), 0) AS costOfGoodsSold
             FROM OrderItem oi
             JOIN oi.order o
             WHERE o.tenant.id = :tenantId
@@ -80,7 +102,21 @@ public interface FinancialAnalyticsRepository extends JpaRepository<Order, UUID>
                 COALESCE(SUM(oi.quantity), 0) AS unitsSold,
                 COALESCE(SUM(oi.unitPrice * oi.quantity), 0) AS netSales,
                 COALESCE(SUM(oi.taxAmount), 0) AS taxCollected,
-                COALESCE(SUM(oi.unitCost * oi.quantity), 0) AS totalCost
+                CASE
+                    WHEN p.id IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM ProductStockEntry pseExists
+                        WHERE pseExists.product.id = p.id
+                          AND pseExists.tenant.id = :tenantId
+                    ) THEN (
+                        SELECT COALESCE(SUM(pse.totalCost), 0)
+                        FROM ProductStockEntry pse
+                        WHERE pse.product.id = p.id
+                          AND pse.tenant.id = :tenantId
+                          AND pse.createdAt >= :fromDateTime
+                          AND pse.createdAt < :toDateTimeExclusive
+                    )
+                    ELSE COALESCE(SUM(oi.unitCost * oi.quantity), 0)
+                END AS totalCost
             FROM OrderItem oi
             JOIN oi.order o
             LEFT JOIN oi.product p
@@ -96,8 +132,7 @@ public interface FinancialAnalyticsRepository extends JpaRepository<Order, UUID>
                       AND pay.status = :approvedStatus
                 )
               )
-            GROUP BY p.id, oi.productName
-            ORDER BY COALESCE(SUM(oi.unitPrice * oi.quantity), 0) - COALESCE(SUM(oi.unitCost * oi.quantity), 0) DESC
+            GROUP BY p.id, CASE WHEN p.id IS NULL THEN oi.productName ELSE '' END
             """)
     List<ProductMarginProjection> aggregateProductMargins(
             @Param("tenantId") UUID tenantId,
@@ -106,6 +141,23 @@ public interface FinancialAnalyticsRepository extends JpaRepository<Order, UUID>
             @Param("fromDateTime") OffsetDateTime fromDateTime,
             @Param("toDateTimeExclusive") OffsetDateTime toDateTimeExclusive,
             @Param("paidOnly") boolean paidOnly
+    );
+
+    @Query("""
+            SELECT
+                pse.product.id AS productId,
+                MAX(pse.product.name) AS productName,
+                COALESCE(SUM(pse.totalCost), 0) AS totalEntryCost
+            FROM ProductStockEntry pse
+            WHERE pse.tenant.id = :tenantId
+              AND pse.createdAt >= :fromDateTime
+              AND pse.createdAt < :toDateTimeExclusive
+            GROUP BY pse.product.id
+            """)
+    List<ProductStockEntryCostProjection> aggregateStockEntryCostsByProduct(
+            @Param("tenantId") UUID tenantId,
+            @Param("fromDateTime") OffsetDateTime fromDateTime,
+            @Param("toDateTimeExclusive") OffsetDateTime toDateTimeExclusive
     );
 
     interface OrderFinancialTotalsProjection {
@@ -127,5 +179,11 @@ public interface FinancialAnalyticsRepository extends JpaRepository<Order, UUID>
         BigDecimal getNetSales();
         BigDecimal getTaxCollected();
         BigDecimal getTotalCost();
+    }
+
+    interface ProductStockEntryCostProjection {
+        UUID getProductId();
+        String getProductName();
+        BigDecimal getTotalEntryCost();
     }
 }

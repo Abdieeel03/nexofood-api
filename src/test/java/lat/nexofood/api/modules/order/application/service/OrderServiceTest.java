@@ -608,4 +608,89 @@ class OrderServiceTest {
 
         verify(orderRepository, never()).save(any());
     }
+
+    @Test
+    @DisplayName("updateStatus: bloquea pasar un pedido DELIVERY a EN_CAMINO si no tiene repartidor asignado incluso para OWNER o ADMIN")
+    void updateStatusBlocksEnCaminoWithoutAssignedDeliveryStaff() {
+        UUID orderId = UUID.randomUUID();
+        Order unassignedDeliveryOrder = Order.builder()
+                .id(orderId)
+                .tenant(tenant)
+                .customer(customer)
+                .deliveryStaff(null)
+                .orderNumber("ORD-000050")
+                .deliveryType(DeliveryType.DELIVERY)
+                .status(OrderStatus.LISTO_PARA_ENTREGA)
+                .items(new ArrayList<>())
+                .build();
+
+        when(orderRepository.findByIdAndTenantIdForUpdate(orderId, tenant.getId()))
+                .thenReturn(Optional.of(unassignedDeliveryOrder));
+        when(tenantAccessService.isSuperAdmin()).thenReturn(false);
+        when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
+                .thenReturn(Optional.of(TenantStaffRole.OWNER));
+
+        BadRequestException ex = assertThrows(BadRequestException.class, () ->
+                orderService.updateStatus(tenant.getId(), orderId, OrderStatus.EN_CAMINO)
+        );
+        assertEquals(
+                "No se puede pasar a estado 'En camino' sin haber asignado un repartidor.",
+                ex.getMessage()
+        );
+        verify(orderRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("createEntityFromApprovedPayment: no descuenta stock por segunda vez cuando el pago ya tiene stockReserved = true")
+    void createEntityFromApprovedPaymentSkipsDuplicateStockConsumptionWhenAlreadyReserved() {
+        // Simulamos que el checkout ya descontó 2 unidades (stock pasó de 10 a 8 al iniciar checkout)
+        burger.setStock(8);
+
+        OrderDraft draftWithReservedStock = OrderDraft.builder()
+                .tenantId(tenant.getId())
+                .customerUserId(customerUser.getId())
+                .deliveryType(DeliveryType.TAKEAWAY)
+                .subtotal(new BigDecimal("100.00"))
+                .taxTotal(new BigDecimal("18.00"))
+                .deliveryFee(new BigDecimal("0.00"))
+                .total(new BigDecimal("118.00"))
+                .items(List.of(
+                        lat.nexofood.api.modules.order.application.dto.OrderDraftItem.builder()
+                                .productId(burger.getId())
+                                .productName(burger.getName())
+                                .unitPrice(new BigDecimal("50.00"))
+                                .unitCost(new BigDecimal("15.00"))
+                                .quantity(2)
+                                .lineSubtotal(new BigDecimal("100.00"))
+                                .taxRate(new BigDecimal("18.00"))
+                                .taxAmount(new BigDecimal("18.00"))
+                                .build()
+                ))
+                .build();
+
+        Payment reservedApprovedPayment = Payment.builder()
+                .id(UUID.randomUUID())
+                .tenant(tenant)
+                .customerId(customerUser.getId())
+                .status(PaymentStatus.APPROVED)
+                .stockReserved(true)
+                .amount(new BigDecimal("118.00"))
+                .checkoutSnapshot(draftWithReservedStock)
+                .build();
+
+        when(tenantCustomerRepository.findById(new TenantCustomerId(tenant.getId(), customerUser.getId())))
+                .thenReturn(Optional.of(customer));
+        when(productRepository.findByIdAndTenantId(burger.getId(), tenant.getId()))
+                .thenReturn(Optional.of(burger));
+        when(orderRepository.countByTenantId(tenant.getId())).thenReturn(0L);
+        when(orderRepository.existsByOrderNumberAndTenantId("ORD-000001", tenant.getId())).thenReturn(false);
+        when(orderRepository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        Order created = orderService.createEntityFromApprovedPayment(reservedApprovedPayment);
+
+        assertNotNull(created);
+        // Stock permanece en 8 (no se volvió a descontar otras 2 unidades)
+        assertEquals(8, burger.getStock());
+        verify(productRepository, never()).findByIdAndTenantIdForUpdate(any(), any());
+    }
 }
