@@ -1,7 +1,6 @@
 package lat.nexofood.api.common.security;
 
 import lat.nexofood.api.modules.identity.domain.User;
-import lat.nexofood.api.modules.identity.domain.UserSystemRole;
 import lat.nexofood.api.modules.store.domain.TenantStaffRole;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantMemberRepository;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
@@ -33,9 +32,6 @@ public class TenantAccessService {
         }
         try {
             User user = currentUserProvider.getCurrentUser();
-            if (user.getSystemRole() == UserSystemRole.SUPERADMIN) {
-                return true;
-            }
             return isDirectOwner(tenantId, user.getId())
                     || tenantMemberRepository.existsByTenantIdAndUserIdAndIsActiveTrue(tenantId, user.getId());
         } catch (Exception e) {
@@ -50,9 +46,6 @@ public class TenantAccessService {
         }
         try {
             User user = currentUserProvider.getCurrentUser();
-            if (user.getSystemRole() == UserSystemRole.SUPERADMIN) {
-                return true;
-            }
             return isDirectOwner(tenantId, user.getId())
                     || tenantMemberRepository.existsByTenantIdAndUserIdAndIsActiveTrueAndRoleIn(
                     tenantId, user.getId(), Arrays.asList(TenantStaffRole.OWNER)
@@ -69,9 +62,6 @@ public class TenantAccessService {
         }
         try {
             User user = currentUserProvider.getCurrentUser();
-            if (user.getSystemRole() == UserSystemRole.SUPERADMIN) {
-                return true;
-            }
             boolean ownerIncluded = Arrays.asList(roles).contains(TenantStaffRole.OWNER);
             if (ownerIncluded && isDirectOwner(tenantId, user.getId())) {
                 return true;

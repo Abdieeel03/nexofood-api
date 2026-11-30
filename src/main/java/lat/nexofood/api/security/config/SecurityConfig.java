@@ -133,8 +133,8 @@ public class SecurityConfig {
                         .requestMatchers("/actuator/health", "/actuator/info").permitAll()
                         .requestMatchers("/actuator/**").hasRole("SUPERADMIN")
                         .requestMatchers("/swagger-ui/**", "/v3/api-docs/**", "/swagger-ui.html").permitAll()
-                        // Identity: registro y login de plataforma (público)
-                        .requestMatchers("/api/auth/**", "/api/v1/auth/register", "/api/v1/auth/login", "/api/v1/auth/refresh").permitAll()
+                        // Identity: registro, login, refresh y logout de plataforma (público)
+                        .requestMatchers("/api/auth/**", "/api/v1/auth/register", "/api/v1/auth/login", "/api/v1/auth/refresh", "/api/v1/auth/logout").permitAll()
                         // Planes de suscripción SaaS (público)
                         .requestMatchers(HttpMethod.GET, "/api/v1/plans").permitAll()
                         // Tenants: datos públicos de la tienda para el storefront (sin token)
@@ -153,6 +153,15 @@ public class SecurityConfig {
                         // Mercado Pago: webhook verificado con x-signature y callback OAuth con state firmado
                         .requestMatchers("/api/v1/webhooks/mercadopago").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/mercadopago/oauth/callback").permitAll()
+                        // Notifications SSE: autenticación validada en servicio mediante Bearer JWT o ticket temporal de un solo uso
+                        .requestMatchers(HttpMethod.GET, "/api/v1/notifications/stream").permitAll()
+                        // Tracking: webhook autenticado por X-Tracking-Secret o Bearer JWT, y streams SSE autenticados por ticket temporal o Bearer JWT
+                        .requestMatchers(HttpMethod.POST, "/api/v1/webhooks/tracking/**").permitAll()
+                        .requestMatchers(
+                                HttpMethod.GET,
+                                "/api/v1/tenants/*/tracking/stream",
+                                "/api/v1/store/*/orders/*/tracking/stream"
+                        ).permitAll()
                         .anyRequest().authenticated()
                 );
 

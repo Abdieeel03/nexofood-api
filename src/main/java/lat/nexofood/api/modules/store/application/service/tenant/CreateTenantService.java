@@ -24,11 +24,21 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class CreateTenantService implements CreateTenantUseCase {
+
+    public static final Set<String> RESERVED_SUBDOMAINS = Set.of(
+            "www", "app", "api", "admin", "superadmin",
+            "mail", "smtp", "imap", "cdn", "static", "assets",
+            "docs", "status", "blog", "help", "support", "soporte",
+            "auth", "login", "register", "store", "dashboard",
+            "webhooks", "localhost"
+    );
 
     private static final List<SubscriptionStatus> VALID_STATUSES = List.of(
             SubscriptionStatus.TRIAL,
@@ -45,6 +55,10 @@ public class CreateTenantService implements CreateTenantUseCase {
     @Transactional
     public TenantResponse execute(TenantCreateRequest request) {
         log.info("Creando tenant con slug: {}", request.slug());
+
+        if (request.slug() != null && RESERVED_SUBDOMAINS.contains(request.slug().trim().toLowerCase(Locale.ROOT))) {
+            throw new BadRequestException("El identificador de tienda '" + request.slug() + "' está reservado por el sistema.");
+        }
 
         User owner = currentUserProvider.getCurrentUser();
 
@@ -78,6 +92,14 @@ public class CreateTenantService implements CreateTenantUseCase {
 
         if (tenantRepository.existsByOwnerId(owner.getId())) {
             throw new ResourceConflictException("El usuario ya es propietario de un restaurante");
+        }
+
+        boolean deliveryEnabled = request.deliveryEnabled() == null || Boolean.TRUE.equals(request.deliveryEnabled());
+        boolean takeawayEnabled = request.takeawayEnabled() == null || Boolean.TRUE.equals(request.takeawayEnabled());
+        boolean dineInEnabled = request.dineInEnabled() == null || Boolean.TRUE.equals(request.dineInEnabled());
+        if (!deliveryEnabled && !takeawayEnabled && !dineInEnabled) {
+            throw new BadRequestException(
+                    "Debe habilitar al menos una modalidad de atención (delivery, para llevar o consumo en local).");
         }
 
         Tenant tenant = tenantMapper.toEntity(request, subscription, owner);

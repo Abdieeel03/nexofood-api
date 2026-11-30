@@ -49,5 +49,11 @@ public record TenantUpdateRequest(
 
         LocalTime closingTime,
 
-        Boolean isOpen
+        Boolean isOpen,
+
+        Boolean deliveryEnabled,
+
+        Boolean takeawayEnabled,
+
+        Boolean dineInEnabled
 ) {}

@@ -18,6 +18,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 
 @Service
@@ -71,6 +72,15 @@ public class CategoryServiceImpl implements CategoryService {
 
         Category category = categoryMapper.toEntity(request, tenant);
         category.setName(normalizedName);
+        if (request.sortOrder() == null) {
+            int nextSortOrder = categoryRepository.findAllByTenantIdOrderBySortOrderAsc(tenantId).stream()
+                    .map(Category::getSortOrder)
+                    .filter(Objects::nonNull)
+                    .mapToInt(Integer::intValue)
+                    .max()
+                    .orElse(0) + 1;
+            category.setSortOrder(nextSortOrder);
+        }
         Category saved = categoryRepository.save(category);
         return categoryMapper.toResponse(saved);
     }

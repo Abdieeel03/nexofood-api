@@ -10,6 +10,7 @@ import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.response.PageResponse;
 import lat.nexofood.api.common.security.CurrentUserProvider;
 import lat.nexofood.api.common.security.TenantAccessService;
+import lat.nexofood.api.common.util.DeliveryFeeCalculator;
 import lat.nexofood.api.common.util.GeoUtils;
 import lat.nexofood.api.modules.catalog.application.service.ProductPricingService;
 import lat.nexofood.api.modules.catalog.application.service.ProductStockService;
@@ -37,6 +38,8 @@ import lat.nexofood.api.modules.order.web.mapper.OrderItemMapper;
 import lat.nexofood.api.modules.order.web.mapper.OrderMapper;
 import lat.nexofood.api.modules.payment.application.service.PaymentRefundService;
 import lat.nexofood.api.modules.payment.domain.Payment;
+import lat.nexofood.api.modules.payment.domain.PaymentStatus;
+import lat.nexofood.api.modules.payment.infrastructure.repository.PaymentRepository;
 import lat.nexofood.api.modules.store.application.service.customer.CurrentCustomerResolver;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantCustomer;
@@ -93,8 +96,12 @@ public class OrderServiceImpl implements OrderService {
     private final PaymentRefundService paymentRefundService;
     private final SecurityAuditLogger securityAuditLogger;
     private final EtaProvider etaProvider;
+
+    @Autowired(required = false)
+    private DeliveryFeeCalculator deliveryFeeCalculator = new DeliveryFeeCalculator();
     private final DeliveryTrackingService deliveryTrackingService;
     private final NotificationService notificationService;
+    private final PaymentRepository paymentRepository;
 
     @Autowired
     public OrderServiceImpl(
@@ -119,7 +126,8 @@ public class OrderServiceImpl implements OrderService {
             @Autowired(required = false) SecurityAuditLogger securityAuditLogger,
             @Autowired(required = false) EtaProvider etaProvider,
             @Autowired(required = false) DeliveryTrackingService deliveryTrackingService,
-            @Autowired(required = false) NotificationService notificationService
+            @Autowired(required = false) NotificationService notificationService,
+            @Autowired(required = false) PaymentRepository paymentRepository
     ) {
         this.orderRepository = orderRepository;
         this.productRepository = productRepository;
@@ -145,6 +153,58 @@ public class OrderServiceImpl implements OrderService {
         this.etaProvider = etaProvider != null ? etaProvider : new HaversineEtaProvider();
         this.deliveryTrackingService = deliveryTrackingService;
         this.notificationService = notificationService;
+        this.paymentRepository = paymentRepository;
+    }
+
+    public OrderServiceImpl(
+            OrderRepository orderRepository,
+            ProductRepository productRepository,
+            TenantRepository tenantRepository,
+            TenantCustomerRepository tenantCustomerRepository,
+            TenantMemberRepository tenantMemberRepository,
+            CustomerAddressRepository customerAddressRepository,
+            ProductPricingService pricingService,
+            TaxCalculationService taxCalculationService,
+            OrderMapper orderMapper,
+            OrderItemMapper orderItemMapper,
+            CurrentCustomerResolver currentCustomerResolver,
+            SubscriptionGuard subscriptionGuard,
+            OrderStateMachine orderStateMachine,
+            PaymentGuard paymentGuard,
+            TenantAccessService tenantAccessService,
+            CurrentUserProvider currentUserProvider,
+            ProductStockService productStockService,
+            PaymentRefundService paymentRefundService,
+            SecurityAuditLogger securityAuditLogger,
+            EtaProvider etaProvider,
+            DeliveryTrackingService deliveryTrackingService,
+            NotificationService notificationService
+    ) {
+        this(
+                orderRepository,
+                productRepository,
+                tenantRepository,
+                tenantCustomerRepository,
+                tenantMemberRepository,
+                customerAddressRepository,
+                pricingService,
+                taxCalculationService,
+                orderMapper,
+                orderItemMapper,
+                currentCustomerResolver,
+                subscriptionGuard,
+                orderStateMachine,
+                paymentGuard,
+                tenantAccessService,
+                currentUserProvider,
+                productStockService,
+                paymentRefundService,
+                securityAuditLogger,
+                etaProvider,
+                deliveryTrackingService,
+                notificationService,
+                null
+        );
     }
 
     public OrderServiceImpl(
@@ -487,6 +547,16 @@ public class OrderServiceImpl implements OrderService {
         UUID tenantId = tenant.getId();
         DeliveryType deliveryType = request.deliveryType() != null ? request.deliveryType() : DeliveryType.DELIVERY;
 
+        if (deliveryType == DeliveryType.DELIVERY && Boolean.FALSE.equals(tenant.getDeliveryEnabled())) {
+            throw new BadRequestException("El servicio de delivery no está habilitado para este restaurante.");
+        }
+        if (deliveryType == DeliveryType.TAKEAWAY && Boolean.FALSE.equals(tenant.getTakeawayEnabled())) {
+            throw new BadRequestException("El retiro en tienda (Takeaway) no está habilitado para este restaurante.");
+        }
+        if (deliveryType == DeliveryType.DINE_IN && Boolean.FALSE.equals(tenant.getDineInEnabled())) {
+            throw new BadRequestException("El consumo en local (Dine-in) no está habilitado para este restaurante.");
+        }
+
         UUID customerUserId = resolveCustomerUserId(customer);
 
         CustomerAddress address = null;
@@ -541,7 +611,19 @@ public class OrderServiceImpl implements OrderService {
                     ));
                 }
             }
-            if (tenant.getDefaultDeliveryFee() != null) {
+            if (tenant.getLocation() != null && resolvedDeliveryLocation != null) {
+                EtaEstimate estimate = etaProvider.estimateFromStoreToCustomer(
+                        tenant.getLocation(),
+                        resolvedDeliveryLocation
+                );
+                DeliveryFeeCalculator calculator = deliveryFeeCalculator != null
+                        ? deliveryFeeCalculator
+                        : new DeliveryFeeCalculator();
+                deliveryFee = calculator.calculateFee(
+                        tenant.getDefaultDeliveryFee(),
+                        estimate.estimatedRouteDistanceKm()
+                );
+            } else if (tenant.getDefaultDeliveryFee() != null) {
                 deliveryFee = tenant.getDefaultDeliveryFee().setScale(2, RoundingMode.HALF_UP);
             }
             resolvedLatitude = GeoUtils.getLatitude(resolvedDeliveryLocation);
@@ -573,11 +655,13 @@ public class OrderServiceImpl implements OrderService {
 
             int itemQty = itemRequest.quantity() != null ? itemRequest.quantity() : 0;
             int totalRequestedForProduct = requestedQuantitiesByProduct.merge(product.getId(), itemQty, Integer::sum);
-            if (!product.hasSufficientStock(totalRequestedForProduct)) {
-                int availableStock = product.getStock() != null ? product.getStock() : 0;
+            int availableStock = product.getStock() != null ? product.getStock() : 0;
+            int effectiveAvailableStock = availableStock
+                    + resolveReservedPendingQuantityBySameCustomer(tenantId, customerUserId, product.getId());
+            if (totalRequestedForProduct <= 0 || effectiveAvailableStock < totalRequestedForProduct) {
                 throw new BadRequestException(
                         "Stock insuficiente para el producto '" + product.getName() + "'. Disponible: "
-                                + availableStock + ", solicitado: " + totalRequestedForProduct + "."
+                                + effectiveAvailableStock + ", solicitado: " + totalRequestedForProduct + "."
                 );
             }
 
@@ -596,6 +680,9 @@ public class OrderServiceImpl implements OrderService {
                     .priceId(effectivePrice != null ? effectivePrice.getId() : null)
                     .taxId(effectiveTax != null ? effectiveTax.getId() : null)
                     .unitPrice(calc != null ? calc.baseUnitPrice() : sellingPrice)
+                    .unitCost(product.getCost() != null
+                            ? product.getCost().setScale(2, RoundingMode.HALF_UP)
+                            : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP))
                     .quantity(itemRequest.quantity())
                     .lineSubtotal(calc != null ? calc.subtotal() : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP))
                     .taxRate(calc != null && calc.taxRate() != null ? calc.taxRate() : BigDecimal.ZERO)
@@ -631,6 +718,17 @@ public class OrderServiceImpl implements OrderService {
     @Override
     @Transactional
     public Order persistFromDraft(OrderDraft draft, Tenant tenant, TenantCustomer customer) {
+        return persistFromDraft(draft, tenant, customer, false);
+    }
+
+    @Override
+    @Transactional
+    public Order persistFromDraft(
+            OrderDraft draft,
+            Tenant tenant,
+            TenantCustomer customer,
+            boolean skipStockConsumption
+    ) {
         if (draft == null) {
             throw new BadRequestException("El borrador del pedido (draft) es obligatorio");
         }
@@ -678,7 +776,9 @@ public class OrderServiceImpl implements OrderService {
                     quantitiesByProduct.merge(draftItem.productId(), draftItem.quantity(), Integer::sum);
                 }
             }
-            consumeStockForDraft(tenantId, quantitiesByProduct);
+            if (!skipStockConsumption) {
+                consumeStockForDraft(tenantId, quantitiesByProduct);
+            }
 
             for (OrderDraftItem draftItem : draft.items()) {
                 Product product = draftItem.productId() != null
@@ -699,6 +799,14 @@ public class OrderServiceImpl implements OrderService {
                     tax = product.getTax();
                 }
 
+                BigDecimal resolvedUnitCost = draftItem.unitCost();
+                if (resolvedUnitCost == null && product != null && product.getCost() != null) {
+                    resolvedUnitCost = product.getCost();
+                }
+                if (resolvedUnitCost == null) {
+                    resolvedUnitCost = BigDecimal.ZERO;
+                }
+
                 OrderItem orderItem = OrderItem.builder()
                         .order(order)
                         .tenant(tenant)
@@ -707,6 +815,7 @@ public class OrderServiceImpl implements OrderService {
                         .tax(tax)
                         .productName(draftItem.productName())
                         .unitPrice(draftItem.unitPrice())
+                        .unitCost(resolvedUnitCost.setScale(2, RoundingMode.HALF_UP))
                         .quantity(draftItem.quantity())
                         .subtotal(draftItem.lineSubtotal())
                         .taxRate(draftItem.taxRate() != null ? draftItem.taxRate() : BigDecimal.ZERO)
@@ -754,7 +863,8 @@ public class OrderServiceImpl implements OrderService {
             throw new BadRequestException("El monto del pago no coincide con el total del snapshot del pedido");
         }
 
-        return persistFromDraft(draft, tenant, customer);
+        boolean skipStockConsumption = Boolean.TRUE.equals(payment.getStockReserved());
+        return persistFromDraft(draft, tenant, customer, skipStockConsumption);
     }
 
     @Override
@@ -942,6 +1052,12 @@ public class OrderServiceImpl implements OrderService {
         OrderStatus previousStatus = order.getStatus();
         orderStateMachine.validateTransition(order, newStatus, staffRole, isSuperAdmin, actorUserId);
 
+        if (newStatus == OrderStatus.EN_CAMINO
+                && order.getDeliveryType() == DeliveryType.DELIVERY
+                && order.getDeliveryStaff() == null) {
+            throw new BadRequestException("No se puede pasar a estado 'En camino' sin haber asignado un repartidor.");
+        }
+
         if (newStatus == OrderStatus.EN_PREPARACION && paymentGuard != null) {
             paymentGuard.assertCanMoveToPreparation(order);
         }
@@ -999,6 +1115,81 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     @Transactional
+    public OrderResponse releasePendingOrder(UUID tenantId, UUID orderId) {
+        Order order = orderRepository.findByIdAndTenantIdForUpdate(orderId, tenantId)
+                .or(() -> orderRepository.findByIdAndTenantId(orderId, tenantId))
+                .orElseThrow(() -> new ResourceNotFoundException("Orden no encontrada con ID: " + orderId));
+
+        if (order.getStatus() != OrderStatus.PENDIENTE) {
+            throw new BadRequestException("Solo se pueden liberar órdenes en estado PENDIENTE. Estado actual: " + order.getStatus());
+        }
+        if (hasApprovedPayment(order)) {
+            throw new BadRequestException("La orden ya cuenta con un pago aprobado; cancélela mediante actualización de estado para procesar el reembolso.");
+        }
+
+        restoreStockForOrder(order);
+        order.setStatus(OrderStatus.CANCELADO);
+        order.setEstimatedDeliveryMinutes(null);
+        order.setEstimatedArrivalAt(null);
+
+        Order savedOrder = orderRepository.save(order);
+        if (deliveryTrackingService != null) {
+            deliveryTrackingService.onOrderClosed(savedOrder);
+        }
+        securityAuditLogger.logEvent(
+                AuditAction.ORDER_CANCELLATION,
+                tenantId,
+                orderId.toString(),
+                "Pedido " + order.getOrderNumber() + " liberado manualmente desde PENDIENTE"
+        );
+        if (notificationService != null) {
+            notificationService.notifyOrderStatusChanged(savedOrder != null ? savedOrder : order);
+        }
+        return orderMapper.toResponse(savedOrder);
+    }
+
+    @Override
+    @Transactional
+    public int releaseExpiredPendingOrdersForTenant(UUID tenantId, OffsetDateTime cutoff) {
+        List<Order> expiredOrders = orderRepository.findExpiredUnpaidPendingOrders(
+                tenantId,
+                OrderStatus.PENDIENTE,
+                lat.nexofood.api.modules.payment.domain.PaymentStatus.APPROVED,
+                cutoff
+        );
+        int released = 0;
+        for (Order candidate : expiredOrders) {
+            Order locked = orderRepository.findByIdAndTenantIdForUpdate(candidate.getId(), tenantId).orElse(candidate);
+            if (locked.getStatus() != OrderStatus.PENDIENTE) {
+                continue;
+            }
+            if (hasApprovedPayment(locked)) {
+                continue;
+            }
+            restoreStockForOrder(locked);
+            locked.setStatus(OrderStatus.CANCELADO);
+            locked.setEstimatedDeliveryMinutes(null);
+            locked.setEstimatedArrivalAt(null);
+            Order saved = orderRepository.save(locked);
+            if (deliveryTrackingService != null) {
+                deliveryTrackingService.onOrderClosed(saved);
+            }
+            securityAuditLogger.logEvent(
+                    AuditAction.ORDER_CANCELLATION,
+                    tenantId,
+                    locked.getId().toString(),
+                    "Pedido " + locked.getOrderNumber() + " liberado automáticamente por expiración de tiempo pendiente"
+            );
+            if (notificationService != null) {
+                notificationService.notifyOrderStatusChanged(saved != null ? saved : locked);
+            }
+            released++;
+        }
+        return released;
+    }
+
+    @Override
+    @Transactional
     public void cancelPendingOrderFromRefund(Order order) {
         if (order == null || order.getStatus() != OrderStatus.PENDIENTE) {
             return;
@@ -1041,6 +1232,18 @@ public class OrderServiceImpl implements OrderService {
             deliveryTrackingService.onOrderDispatched(saved);
         }
         return orderMapper.toResponse(saved);
+    }
+
+    private boolean hasApprovedPayment(Order order) {
+        if (paymentGuard == null || order == null || order.getId() == null) {
+            return false;
+        }
+        try {
+            paymentGuard.assertCanMoveToPreparation(order);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private UUID resolveCustomerUserId(TenantCustomer customer) {
@@ -1099,14 +1302,45 @@ public class OrderServiceImpl implements OrderService {
         if (Boolean.FALSE.equals(tenant.getIsActive())) {
             throw new BadRequestException("El restaurante '" + tenant.getName() + "' no se encuentra activo actualmente");
         }
-        if (Boolean.FALSE.equals(tenant.getIsOpen())
-                || (tenant.getOpeningTime() != null && tenant.getClosingTime() != null
-                        && !tenant.isWithinOperatingHours(LocalTime.now()))) {
+        if (Boolean.FALSE.equals(tenant.getIsOpen())) {
             throw new BadRequestException("El restaurante '" + tenant.getName() + "' se encuentra cerrado en este momento");
         }
         if (subscriptionGuard != null) {
             subscriptionGuard.assertActive(tenant.getId());
         }
+    }
+
+    private int resolveReservedPendingQuantityBySameCustomer(
+            UUID tenantId,
+            UUID customerUserId,
+            UUID productId
+    ) {
+        if (paymentRepository == null || tenantId == null || customerUserId == null || productId == null) {
+            return 0;
+        }
+        List<Payment> pendingPayments = paymentRepository.findAllByTenantIdAndCustomerIdAndStatusIn(
+                tenantId,
+                customerUserId,
+                List.of(PaymentStatus.PENDING)
+        );
+        if (pendingPayments == null || pendingPayments.isEmpty()) {
+            return 0;
+        }
+        int reserved = 0;
+        for (Payment pending : pendingPayments) {
+            if (!Boolean.TRUE.equals(pending.getStockReserved())
+                    || pending.getOrder() != null
+                    || pending.getCheckoutSnapshot() == null
+                    || pending.getCheckoutSnapshot().items() == null) {
+                continue;
+            }
+            for (OrderDraftItem item : pending.getCheckoutSnapshot().items()) {
+                if (item != null && productId.equals(item.productId()) && item.quantity() != null && item.quantity() > 0) {
+                    reserved += item.quantity();
+                }
+            }
+        }
+        return reserved;
     }
 
     private void consumeStockForDraft(UUID tenantId, Map<UUID, Integer> quantitiesByProduct) {

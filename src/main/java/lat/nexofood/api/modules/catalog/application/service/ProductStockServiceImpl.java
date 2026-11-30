@@ -4,6 +4,8 @@ import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.modules.catalog.domain.Product;
 import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductRepository;
+import lat.nexofood.api.modules.inventory.domain.ProductStock;
+import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockRepository;
 import lat.nexofood.api.modules.notification.application.service.NotificationService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
@@ -19,19 +21,29 @@ import java.util.UUID;
 public class ProductStockServiceImpl implements ProductStockService {
 
     private final ProductRepository productRepository;
+    private final ProductStockRepository productStockRepository;
     private final NotificationService notificationService;
 
     @Autowired
     public ProductStockServiceImpl(
             ProductRepository productRepository,
+            @Autowired(required = false) ProductStockRepository productStockRepository,
             @Autowired(required = false) NotificationService notificationService
     ) {
         this.productRepository = productRepository;
+        this.productStockRepository = productStockRepository;
         this.notificationService = notificationService;
     }
 
+    public ProductStockServiceImpl(
+            ProductRepository productRepository,
+            NotificationService notificationService
+    ) {
+        this(productRepository, null, notificationService);
+    }
+
     public ProductStockServiceImpl(ProductRepository productRepository) {
-        this(productRepository, null);
+        this(productRepository, null, null);
     }
 
     @Override
@@ -60,8 +72,19 @@ public class ProductStockServiceImpl implements ProductStockService {
                 throw new BadRequestException("El producto '" + product.getName() + "' no está disponible actualmente.");
             }
 
+            ProductStock productStock = resolveOrCreateProductStock(product, tenantId);
+            if (productStock != null && productStock.getCurrentStock() != null) {
+                product.updateStock(productStock.getCurrentStock());
+            }
+
             product.decreaseStock(quantity);
             Product savedProduct = productRepository.save(product);
+
+            if (productStock != null) {
+                productStock.updateStock(product.getStock());
+                productStockRepository.save(productStock);
+            }
+
             if (notificationService != null) {
                 notificationService.checkAndNotifyProductStock(savedProduct != null ? savedProduct : product);
             }
@@ -88,9 +111,32 @@ public class ProductStockServiceImpl implements ProductStockService {
             productRepository.findByIdAndTenantIdForUpdate(productId, tenantId)
                     .or(() -> productRepository.findByIdAndTenantId(productId, tenantId))
                     .ifPresent(product -> {
+                        ProductStock productStock = resolveOrCreateProductStock(product, tenantId);
+                        if (productStock != null && productStock.getCurrentStock() != null) {
+                            product.updateStock(productStock.getCurrentStock());
+                        }
+
                         product.increaseStock(quantity);
                         productRepository.save(product);
+
+                        if (productStock != null) {
+                            productStock.updateStock(product.getStock());
+                            productStockRepository.save(productStock);
+                        }
                     });
         }
+    }
+
+    private ProductStock resolveOrCreateProductStock(Product product, UUID tenantId) {
+        if (productStockRepository == null || product == null || product.getId() == null) {
+            return null;
+        }
+        return productStockRepository.findByProductIdAndTenantIdForUpdate(product.getId(), tenantId)
+                .or(() -> productStockRepository.findByProductIdAndTenantId(product.getId(), tenantId))
+                .orElseGet(() -> ProductStock.builder()
+                        .tenant(product.getTenant())
+                        .product(product)
+                        .currentStock(product.getStock() != null ? product.getStock() : 0)
+                        .build());
     }
 }

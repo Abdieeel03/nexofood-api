@@ -182,4 +182,42 @@ class CreateTenantServiceTest {
 
         assertThrows(ResourceConflictException.class, () -> createTenantService.execute(request));
     }
+
+    @Test
+    @DisplayName("Lanza BadRequestException cuando el slug es un subdominio reservado")
+    void throwsBadRequestWhenSlugIsReservedSubdomain() {
+        for (String reserved : new String[]{"api", "www", "admin", "superadmin", "store", "auth", "login", "localhost"}) {
+            TenantCreateRequest request = TenantCreateRequest.builder()
+                    .name("Restaurante Prueba")
+                    .slug(reserved)
+                    .build();
+
+            BadRequestException ex = assertThrows(
+                    BadRequestException.class,
+                    () -> createTenantService.execute(request),
+                    "Debe lanzar BadRequestException para slug reservado: " + reserved
+            );
+
+            assertEquals("El identificador de tienda '" + reserved + "' está reservado por el sistema.", ex.getMessage());
+        }
+
+        verify(tenantRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("Lanza BadRequestException cuando el slug reservado contiene mayúsculas o espacios alrededor")
+    void throwsBadRequestWhenSlugIsReservedWithCaseOrWhitespace() {
+        TenantCreateRequest request = TenantCreateRequest.builder()
+                .name("Restaurante Prueba")
+                .slug("  API  ")
+                .build();
+
+        BadRequestException ex = assertThrows(
+                BadRequestException.class,
+                () -> createTenantService.execute(request)
+        );
+
+        assertEquals("El identificador de tienda '  API  ' está reservado por el sistema.", ex.getMessage());
+        verify(tenantRepository, never()).save(any());
+    }
 }

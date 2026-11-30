@@ -15,6 +15,8 @@ import lat.nexofood.api.modules.catalog.web.dto.request.ProductRequest;
 import lat.nexofood.api.modules.catalog.web.dto.response.ProductResponse;
 import lat.nexofood.api.modules.catalog.web.mapper.ProductMapper;
 import lat.nexofood.api.modules.catalog.web.mapper.ProductPriceMapper;
+import lat.nexofood.api.modules.inventory.domain.ProductStock;
+import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockRepository;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import lat.nexofood.api.modules.subscription.application.service.guard.SubscriptionGuard;
@@ -53,6 +55,8 @@ class ProductServiceTest {
     private TaxRepository taxRepository;
     @Mock
     private SubscriptionGuard subscriptionGuard;
+    @Mock
+    private ProductStockRepository productStockRepository;
 
     private ProductServiceImpl productService;
     private Tenant tenant;
@@ -74,7 +78,9 @@ class ProductServiceTest {
                 categoryRepository,
                 taxRepository,
                 productMapper,
-                subscriptionGuard
+                subscriptionGuard,
+                null,
+                productStockRepository
         );
 
         tenantId = UUID.randomUUID();
@@ -131,6 +137,7 @@ class ProductServiceTest {
                 .name("Royal Burger")
                 .description("Con huevo y queso")
                 .price(new BigDecimal("24.50"))
+                .cost(new BigDecimal("12.00"))
                 .stock(25)
                 .isAvailable(true)
                 .build();
@@ -141,14 +148,19 @@ class ProductServiceTest {
         assertEquals("Royal Burger", response.name());
         assertEquals(new BigDecimal("24.50"), response.price());
         assertEquals(new BigDecimal("24.50"), response.basePrice());
-        assertEquals(25, response.stock());
+        // En creación se ignora stock y cost enviados: inicia con 0 y 0.00, y crea fila en product_stock
+        assertEquals(0, response.stock());
+        assertEquals(new BigDecimal("0.00"), response.cost());
         assertEquals("Clásicas", response.categoryName());
         assertEquals("IGV 18%", response.taxName());
+        verify(productStockRepository).save(argThat((ProductStock ps) ->
+                ps.getCurrentStock() != null && ps.getCurrentStock() == 0 && ps.getProduct() != null
+        ));
     }
 
     @Test
-    @DisplayName("create: asigna stock 0 por defecto si no se envía y rechaza stock negativo")
-    void createProductDefaultsStockToZeroAndRejectsNegative() {
+    @DisplayName("create: siempre inicializa stock en 0 y costo en 0.00 aunque no se envíen o se envíen otros valores")
+    void createProductDefaultsStockAndCostToZero() {
         SubscriptionPlan plan = SubscriptionPlan.builder().maxProducts(50).build();
         when(tenantRepository.findById(tenantId)).thenReturn(Optional.of(tenant));
         when(subscriptionGuard.getLimits(tenantId)).thenReturn(plan);
@@ -166,14 +178,18 @@ class ProductServiceTest {
 
         ProductResponse created = productService.create(tenantId, defaultStockReq);
         assertEquals(0, created.stock());
+        assertEquals(new BigDecimal("0.00"), created.cost());
 
-        ProductRequest negativeStockReq = ProductRequest.builder()
+        ProductRequest ignoredValuesReq = ProductRequest.builder()
                 .name("Gaseosa")
                 .price(new BigDecimal("6.00"))
-                .stock(-3)
+                .stock(50)
+                .cost(new BigDecimal("3.50"))
                 .build();
 
-        assertThrows(BadRequestException.class, () -> productService.create(tenantId, negativeStockReq));
+        ProductResponse secondCreated = productService.create(tenantId, ignoredValuesReq);
+        assertEquals(0, secondCreated.stock());
+        assertEquals(new BigDecimal("0.00"), secondCreated.cost());
     }
 
     @Test

@@ -17,6 +17,9 @@ public record StorefrontMenuResponse(
         LocalTime openingTime,
         LocalTime closingTime,
         Boolean isOpen,
+        Boolean deliveryEnabled,
+        Boolean takeawayEnabled,
+        Boolean dineInEnabled,
         List<StorefrontCategoryResponse> categories,
         List<StorefrontProductResponse> uncategorizedProducts
 ) {}

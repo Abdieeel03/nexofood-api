@@ -6,6 +6,7 @@ import lat.nexofood.api.modules.cart.domain.Cart;
 import lat.nexofood.api.modules.cart.domain.CartItem;
 import lat.nexofood.api.modules.cart.infrastructure.repository.CartItemRepository;
 import lat.nexofood.api.modules.cart.infrastructure.repository.CartRepository;
+import lat.nexofood.api.modules.catalog.application.service.ProductStockService;
 import lat.nexofood.api.modules.order.application.dto.OrderDraft;
 import lat.nexofood.api.modules.order.application.dto.OrderDraftItem;
 import lat.nexofood.api.modules.order.application.service.OrderService;
@@ -43,6 +44,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -76,6 +78,8 @@ class OrderPaymentServiceTest {
     private CurrentCustomerResolver currentCustomerResolver;
     @Mock
     private TenantConnectionPreparer tenantConnectionPreparer;
+    @Mock
+    private ProductStockService productStockService;
 
     private OrderPaymentServiceImpl orderPaymentService;
     private Tenant tenant;
@@ -104,7 +108,8 @@ class OrderPaymentServiceTest {
                 frontendProperties,
                 currentCustomerResolver,
                 new PaymentMapper(),
-                tenantConnectionPreparer
+                tenantConnectionPreparer,
+                productStockService
         );
 
         tenant = Tenant.builder()
@@ -326,5 +331,76 @@ class OrderPaymentServiceTest {
         assertEquals(PaymentStatus.REFUNDED, payment.getStatus());
         verify(orderService).cancelPendingOrderFromRefund(linkedOrder);
         verify(orderRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("startCheckout y webhook REJECTED/CANCELED/EXPIRED: reservan stock al iniciar checkout, restauran intentos previos y liberan stock al fallar pago")
+    void startCheckoutReservesStockAndRestoresOnRetryOrRejectedWebhook() {
+        UUID productId = draft.items().getFirst().productId();
+        UUID prevPaymentId = UUID.randomUUID();
+        Payment previousPending = Payment.builder()
+                .id(prevPaymentId)
+                .tenant(tenant)
+                .customerId(customerUser.getId())
+                .mpOrderId("ORD-MP-PREV")
+                .status(PaymentStatus.PENDING)
+                .stockReserved(true)
+                .amount(new BigDecimal("65.50"))
+                .checkoutSnapshot(draft)
+                .build();
+
+        when(oauthService.getValidAccessToken(tenant)).thenReturn("APP_USR-tenant-token");
+        when(paymentRepository.findAllByTenantIdAndCustomerIdAndStatusIn(any(), any(), any()))
+                .thenReturn(List.of(previousPending));
+        when(paymentRepository.findByIdForUpdate(prevPaymentId)).thenReturn(Optional.of(previousPending));
+
+        final List<Payment> savedPayments = new ArrayList<>();
+        when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> {
+            Payment p = inv.getArgument(0);
+            if (p.getId() == null) {
+                p.setId(UUID.randomUUID());
+            }
+            savedPayments.add(p);
+            return p;
+        });
+        when(mercadoPagoClient.createOrder(eq("APP_USR-tenant-token"), any(), any()))
+                .thenReturn(MpOrderResponse.builder()
+                        .id("ORD-MP-NEW")
+                        .status("created")
+                        .statusDetail("created")
+                        .checkoutUrl("https://www.mercadopago.com.pe/checkout/v1/redirect?pref_id=new")
+                        .build());
+
+        orderPaymentService.startCheckout(draft, customer);
+
+        // El intento previo fue cancelado y su stock restaurado (stockReserved=false)
+        assertEquals(PaymentStatus.CANCELED, previousPending.getStatus());
+        assertFalse(previousPending.getStockReserved());
+        verify(productStockService).restoreStock(tenant.getId(), java.util.Map.of(productId, 1));
+
+        // El nuevo intento reservó stock y quedó con stockReserved=true
+        Payment newPending = savedPayments.getLast();
+        assertTrue(newPending.getStockReserved());
+        verify(productStockService).consumeStock(tenant.getId(), java.util.Map.of(productId, 1));
+
+        // Ahora llega notificación de pago REJECTED / CANCELED sin orden creada -> libera el stock una única vez
+        when(paymentRepository.findByMpOrderIdForUpdate("ORD-MP-NEW")).thenReturn(Optional.of(newPending));
+        when(mercadoPagoClient.getOrder("APP_USR-tenant-token", "ORD-MP-NEW")).thenReturn(
+                MpOrderResponse.builder()
+                        .id("ORD-MP-NEW")
+                        .status("canceled")
+                        .statusDetail("expired")
+                        .externalReference(newPending.getId().toString())
+                        .totalAmount(new BigDecimal("65.50"))
+                        .build()
+        );
+
+        orderPaymentService.processMpOrderNotification("ORD-MP-NEW");
+        assertFalse(newPending.getStockReserved());
+        verify(productStockService, times(2)).restoreStock(tenant.getId(), java.util.Map.of(productId, 1));
+
+        // Notificación duplicada -> idempotente, no vuelve a incrementar stock
+        orderPaymentService.processMpOrderNotification("ORD-MP-NEW");
+        verify(productStockService, times(2)).restoreStock(tenant.getId(), java.util.Map.of(productId, 1));
     }
 }

@@ -26,6 +26,15 @@ public interface OrderService {
 
     Order persistFromDraft(OrderDraft draft, Tenant tenant, TenantCustomer customer);
 
+    default Order persistFromDraft(
+            OrderDraft draft,
+            Tenant tenant,
+            TenantCustomer customer,
+            boolean skipStockConsumption
+    ) {
+        return persistFromDraft(draft, tenant, customer);
+    }
+
     Order createEntityFromApprovedPayment(Payment payment);
 
     OrderResponse createFromApprovedPayment(Payment payment);
@@ -54,6 +63,10 @@ public interface OrderService {
     OrderResponse getMyOrderDetailBySlug(String slug, UUID orderId);
 
     OrderResponse updateStatus(UUID tenantId, UUID orderId, OrderStatus newStatus);
+
+    OrderResponse releasePendingOrder(UUID tenantId, UUID orderId);
+
+    int releaseExpiredPendingOrdersForTenant(UUID tenantId, OffsetDateTime cutoff);
 
     void cancelPendingOrderFromRefund(Order order);
 

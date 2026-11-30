@@ -3,8 +3,10 @@ package lat.nexofood.api.modules.tracking.application.service;
 import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.common.exception.ForbiddenException;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
+import lat.nexofood.api.common.exception.UnauthorizedException;
 import lat.nexofood.api.common.security.CurrentUserProvider;
 import lat.nexofood.api.common.security.TenantAccessService;
+import lat.nexofood.api.common.util.DeliveryFeeCalculator;
 import lat.nexofood.api.common.util.GeoUtils;
 import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.order.domain.DeliveryType;
@@ -22,16 +24,22 @@ import lat.nexofood.api.modules.tracking.domain.DeliveryTracking;
 import lat.nexofood.api.modules.tracking.infrastructure.repository.DeliveryLocationHistoryRepository;
 import lat.nexofood.api.modules.tracking.infrastructure.repository.DeliveryTrackingRepository;
 import lat.nexofood.api.modules.tracking.web.dto.request.DriverLocationUpdateRequest;
+import lat.nexofood.api.modules.tracking.web.dto.request.TrackingWebhookLocationRequest;
 import lat.nexofood.api.modules.tracking.web.dto.response.DeliveryEstimateResponse;
 import lat.nexofood.api.modules.tracking.web.dto.response.DeliveryTrackingResponse;
+import lat.nexofood.api.modules.tracking.web.dto.response.TrackingStreamTicketResponse;
 import lat.nexofood.api.modules.tracking.web.mapper.DeliveryTrackingMapper;
 import org.locationtech.jts.geom.Point;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.Collections;
@@ -46,13 +54,20 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
     private final OrderRepository orderRepository;
     private final TenantRepository tenantRepository;
     private final EtaProvider etaProvider;
+
+    @Autowired(required = false)
+    private DeliveryFeeCalculator deliveryFeeCalculator = new DeliveryFeeCalculator();
     private final TrackingProperties properties;
     private final DeliveryTrackingMapper trackingMapper;
     private final CurrentUserProvider currentUserProvider;
     private final TenantAccessService tenantAccessService;
     private final CurrentCustomerResolver currentCustomerResolver;
+    private final TrackingSseService trackingSseService;
+    private final TrackingStreamTicketService trackingStreamTicketService;
 
-    @Autowired
+    @Value("${app.tracking.webhook.secret:dev-tracking-webhook-secret}")
+    private String webhookSecret = "dev-tracking-webhook-secret";
+
     public DeliveryTrackingServiceImpl(
             DeliveryTrackingRepository trackingRepository,
             DeliveryLocationHistoryRepository historyRepository,
@@ -65,6 +80,37 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
             TenantAccessService tenantAccessService,
             CurrentCustomerResolver currentCustomerResolver
     ) {
+        this(
+                trackingRepository,
+                historyRepository,
+                orderRepository,
+                tenantRepository,
+                etaProvider,
+                properties,
+                trackingMapper,
+                currentUserProvider,
+                tenantAccessService,
+                currentCustomerResolver,
+                null,
+                null
+        );
+    }
+
+    @Autowired
+    public DeliveryTrackingServiceImpl(
+            DeliveryTrackingRepository trackingRepository,
+            DeliveryLocationHistoryRepository historyRepository,
+            OrderRepository orderRepository,
+            TenantRepository tenantRepository,
+            EtaProvider etaProvider,
+            TrackingProperties properties,
+            DeliveryTrackingMapper trackingMapper,
+            CurrentUserProvider currentUserProvider,
+            TenantAccessService tenantAccessService,
+            CurrentCustomerResolver currentCustomerResolver,
+            @Autowired(required = false) TrackingSseService trackingSseService,
+            @Autowired(required = false) TrackingStreamTicketService trackingStreamTicketService
+    ) {
         this.trackingRepository = trackingRepository;
         this.historyRepository = historyRepository;
         this.orderRepository = orderRepository;
@@ -75,6 +121,8 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
         this.currentUserProvider = currentUserProvider;
         this.tenantAccessService = tenantAccessService;
         this.currentCustomerResolver = currentCustomerResolver;
+        this.trackingSseService = trackingSseService;
+        this.trackingStreamTicketService = trackingStreamTicketService;
     }
 
     @Override
@@ -87,8 +135,53 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
         if (request == null) {
             throw new BadRequestException("Los datos de ubicación son obligatorios");
         }
-        Point currentPoint = GeoUtils.createPoint(request.latitude(), request.longitude());
+        Order order = loadActiveDeliveryOrderForTracking(tenantId, orderId);
+        validateDriverPermission(tenantId, order);
+        return applyDriverLocationUpdate(order, request);
+    }
 
+    @Override
+    @Transactional
+    public DeliveryTrackingResponse updateDriverLocationFromWebhook(
+            TrackingWebhookLocationRequest request,
+            String trackingSecret
+    ) {
+        if (request == null) {
+            throw new BadRequestException("Los datos de ubicación son obligatorios");
+        }
+
+        boolean authenticatedBySecret = isValidWebhookSecret(trackingSecret);
+        if (!authenticatedBySecret) {
+            if (trackingSecret != null && !trackingSecret.isBlank()) {
+                throw new UnauthorizedException("No autorizado: X-Tracking-Secret inválido");
+            }
+            boolean authenticatedByJwt = currentUserProvider != null
+                    && currentUserProvider.getCurrentEmailOptional().isPresent();
+            if (!authenticatedByJwt) {
+                throw new UnauthorizedException("No autorizado: se requiere X-Tracking-Secret válido o Bearer JWT");
+            }
+        }
+
+        Order order = loadActiveDeliveryOrderForTracking(request.tenantId(), request.orderId());
+        if (request.driverId() != null && !request.driverId().equals(order.getDeliveryStaff().getId())) {
+            throw new ForbiddenException("El repartidor especificado no corresponde al asignado al pedido");
+        }
+        if (!authenticatedBySecret) {
+            validateDriverPermission(request.tenantId(), order);
+        }
+
+        DriverLocationUpdateRequest locationRequest = DriverLocationUpdateRequest.builder()
+                .latitude(request.latitude())
+                .longitude(request.longitude())
+                .heading(request.heading())
+                .speedKmh(request.speedKmh())
+                .accuracyM(request.accuracyM())
+                .build();
+
+        return applyDriverLocationUpdate(order, locationRequest);
+    }
+
+    private Order loadActiveDeliveryOrderForTracking(UUID tenantId, UUID orderId) {
         Order order = orderRepository.findByIdAndTenantId(orderId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("Orden no encontrada con ID: " + orderId));
 
@@ -104,8 +197,13 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
         if (order.getDeliveryStaff() == null) {
             throw new BadRequestException("El pedido aún no tiene un repartidor asignado");
         }
+        return order;
+    }
 
-        validateDriverPermission(tenantId, order);
+    private DeliveryTrackingResponse applyDriverLocationUpdate(Order order, DriverLocationUpdateRequest request) {
+        UUID tenantId = order.getTenant().getId();
+        UUID orderId = order.getId();
+        Point currentPoint = GeoUtils.createPoint(request.latitude(), request.longitude());
 
         OffsetDateTime now = OffsetDateTime.now();
         DeliveryTracking existing = trackingRepository.findByOrderIdAndTenantId(orderId, tenantId).orElse(null);
@@ -181,7 +279,11 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
                 .build();
         historyRepository.save(historyEntry);
 
-        return trackingMapper.toResponse(order, savedTracking, Collections.emptyList(), true, false);
+        DeliveryTrackingResponse response = trackingMapper.toResponse(
+                order, savedTracking, Collections.emptyList(), true, false
+        );
+        broadcastIfAvailable(tenantId, orderId, response);
+        return response;
     }
 
     @Override
@@ -290,20 +392,30 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
 
         EtaEstimate estimate = etaProvider.estimateFromStoreToCustomer(tenant.getLocation(), customerPoint);
         BigDecimal maxRadius = tenant.getDeliveryRadiusKm();
-        boolean withinCoverage = maxRadius == null
-                || estimate.straightDistanceKm().compareTo(maxRadius) <= 0;
+        boolean deliveryEnabled = !Boolean.FALSE.equals(tenant.getDeliveryEnabled());
+        boolean withinCoverage = deliveryEnabled
+                && (maxRadius == null || estimate.straightDistanceKm().compareTo(maxRadius) <= 0);
 
-        BigDecimal deliveryFee = tenant.getDefaultDeliveryFee() != null
-                ? tenant.getDefaultDeliveryFee().setScale(2, RoundingMode.HALF_UP)
-                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        DeliveryFeeCalculator calculator = deliveryFeeCalculator != null
+                ? deliveryFeeCalculator
+                : new DeliveryFeeCalculator();
+        BigDecimal deliveryFee = calculator.calculateFee(
+                tenant.getDefaultDeliveryFee(),
+                estimate.estimatedRouteDistanceKm()
+        );
 
-        String message = withinCoverage
-                ? estimate.message()
-                : String.format(
-                        "Tu ubicación está fuera de la zona de cobertura del restaurante (%.2f km > %.2f km máx.)",
-                        estimate.straightDistanceKm(),
-                        maxRadius
-                );
+        String message;
+        if (!deliveryEnabled) {
+            message = "El servicio de delivery no está habilitado para este restaurante";
+        } else if (withinCoverage) {
+            message = estimate.message();
+        } else {
+            message = String.format(
+                    "Tu ubicación está fuera de la zona de cobertura del restaurante (%.2f km > %.2f km máx.)",
+                    estimate.straightDistanceKm(),
+                    maxRadius
+            );
+        }
 
         return DeliveryEstimateResponse.builder()
                 .tenantId(tenant.getId())
@@ -358,7 +470,11 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
         if (tracking.getRecordedAt() == null) {
             tracking.setRecordedAt(now);
         }
-        trackingRepository.save(tracking);
+        DeliveryTracking savedTracking = trackingRepository.save(tracking);
+        DeliveryTrackingResponse response = trackingMapper.toResponse(
+                order, savedTracking, Collections.emptyList(), true, false
+        );
+        broadcastIfAvailable(tenant.getId(), order.getId(), response);
     }
 
     @Override
@@ -373,16 +489,129 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
                     tracking.setRemainingDistanceKm(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP));
                     tracking.setEtaMinutes(0);
                     tracking.setUpdatedAt(OffsetDateTime.now());
-                    trackingRepository.save(tracking);
+                    DeliveryTracking savedTracking = trackingRepository.save(tracking);
+                    DeliveryTrackingResponse response = trackingMapper.toResponse(
+                            order, savedTracking, Collections.emptyList(), false, false
+                    );
+                    broadcastIfAvailable(order.getTenant().getId(), order.getId(), response);
                 });
     }
 
-    private void validateDriverPermission(UUID tenantId, Order order) {
-        boolean isSuperAdmin = tenantAccessService != null && tenantAccessService.isSuperAdmin();
-        if (isSuperAdmin) {
-            return;
+    @Override
+    public TrackingStreamTicketResponse issueTenantStreamTicket(UUID tenantId) {
+        if (trackingStreamTicketService == null) {
+            throw new IllegalStateException("El servicio de tickets SSE de tracking no está disponible");
+        }
+        UUID userId = currentUserProvider.getCurrentUserId();
+        return trackingStreamTicketService.issueTenantTicket(tenantId, userId);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public SseEmitter subscribeToTenantStream(UUID tenantId, String ticket) {
+        if (trackingSseService == null) {
+            throw new IllegalStateException("El servicio SSE de tracking no está disponible");
         }
 
+        if (ticket != null && !ticket.isBlank()) {
+            if (trackingStreamTicketService == null) {
+                throw new UnauthorizedException("Ticket SSE inválido, expirado o ya utilizado");
+            }
+            trackingStreamTicketService.consumeTenantTicket(ticket, tenantId)
+                    .orElseThrow(() -> new UnauthorizedException("Ticket SSE inválido, expirado o ya utilizado"));
+        } else if (currentUserProvider != null && currentUserProvider.getCurrentEmailOptional().isPresent()) {
+            boolean allowed = tenantAccessService != null && tenantAccessService.hasAnyRole(
+                    tenantId, TenantStaffRole.OWNER, TenantStaffRole.ADMIN
+            );
+            if (!allowed) {
+                throw new ForbiddenException("No tiene permisos para suscribirse al tracking del restaurante");
+            }
+        } else {
+            throw new UnauthorizedException("No autorizado: token inválido, expirado o ausente");
+        }
+
+        return trackingSseService.subscribeTenant(tenantId);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public TrackingStreamTicketResponse issueOrderStreamTicket(String slug, UUID orderId) {
+        if (trackingStreamTicketService == null) {
+            throw new IllegalStateException("El servicio de tickets SSE de tracking no está disponible");
+        }
+        TenantCustomer customer = currentCustomerResolver.resolveBySlug(slug);
+        UUID tenantId = customer.getTenant().getId();
+        UUID userId = resolveCustomerUserId(customer);
+
+        Order order = orderRepository.findByIdAndTenantIdAndCustomerUserId(orderId, tenantId, userId)
+                .orElseThrow(() -> new ResourceNotFoundException("Pedido no encontrado en tu historial"));
+
+        if (order.getDeliveryType() != DeliveryType.DELIVERY) {
+            throw new BadRequestException("El seguimiento de reparto solo está disponible para pedidos a domicilio (DELIVERY)");
+        }
+
+        return trackingStreamTicketService.issueOrderTicket(tenantId, orderId, userId);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public SseEmitter subscribeToOrderStream(String slug, UUID orderId, String ticket) {
+        if (trackingSseService == null) {
+            throw new IllegalStateException("El servicio SSE de tracking no está disponible");
+        }
+
+        Tenant tenant = tenantRepository.findBySlug(slug)
+                .orElseThrow(() -> new ResourceNotFoundException("Restaurante no encontrado con slug: " + slug));
+        UUID tenantId = tenant.getId();
+
+        if (ticket != null && !ticket.isBlank()) {
+            if (trackingStreamTicketService == null) {
+                throw new UnauthorizedException("Ticket SSE inválido, expirado o ya utilizado");
+            }
+            trackingStreamTicketService.consumeOrderTicket(ticket, tenantId, orderId)
+                    .orElseThrow(() -> new UnauthorizedException("Ticket SSE inválido, expirado o ya utilizado"));
+        } else if (currentUserProvider != null && currentUserProvider.getCurrentEmailOptional().isPresent()) {
+            TenantCustomer customer = currentCustomerResolver.resolveBySlug(slug);
+            UUID userId = resolveCustomerUserId(customer);
+            Order order = orderRepository.findByIdAndTenantIdAndCustomerUserId(orderId, tenantId, userId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Pedido no encontrado en tu historial"));
+            if (order.getDeliveryType() != DeliveryType.DELIVERY) {
+                throw new BadRequestException("El seguimiento de reparto solo está disponible para pedidos a domicilio (DELIVERY)");
+            }
+        } else {
+            throw new UnauthorizedException("No autorizado: token inválido, expirado o ausente");
+        }
+
+        return trackingSseService.subscribeOrder(orderId, tenantId);
+    }
+
+    public void setWebhookSecret(String webhookSecret) {
+        this.webhookSecret = webhookSecret;
+    }
+
+    private UUID resolveCustomerUserId(TenantCustomer customer) {
+        return customer.getUser() != null && customer.getUser().getId() != null
+                ? customer.getUser().getId()
+                : customer.getId().getUserId();
+    }
+
+    private boolean isValidWebhookSecret(String providedSecret) {
+        if (providedSecret == null || providedSecret.isBlank() || webhookSecret == null || webhookSecret.isBlank()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                providedSecret.trim().getBytes(StandardCharsets.UTF_8),
+                webhookSecret.trim().getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    private void broadcastIfAvailable(UUID tenantId, UUID orderId, DeliveryTrackingResponse response) {
+        if (trackingSseService != null && response != null) {
+            trackingSseService.broadcast(tenantId, orderId, response);
+        }
+    }
+
+    private void validateDriverPermission(UUID tenantId, Order order) {
         TenantStaffRole role = tenantAccessService != null
                 ? tenantAccessService.getCurrentUserRoleInTenant(tenantId).orElse(null)
                 : null;

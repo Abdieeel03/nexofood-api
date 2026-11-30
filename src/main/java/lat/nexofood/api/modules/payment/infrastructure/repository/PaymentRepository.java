@@ -70,4 +70,14 @@ public interface PaymentRepository extends JpaRepository<Payment, UUID> {
             PaymentStatus status,
             OffsetDateTime expiresBefore
     );
+
+    @Query("""
+            SELECT p FROM Payment p
+            WHERE p.tenant.id = :tenantId
+              AND p.status = lat.nexofood.api.modules.payment.domain.PaymentStatus.PENDING
+              AND p.stockReserved = true
+              AND p.order IS NULL
+            ORDER BY p.createdAt DESC
+            """)
+    List<Payment> findActiveStockReservations(@Param("tenantId") UUID tenantId);
 }

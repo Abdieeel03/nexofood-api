@@ -20,6 +20,8 @@ public class FrontendProperties {
     @Builder.Default
     private String baseUrl = "http://localhost:5173";
 
+    private String storeBaseUrlPattern;
+
     @Builder.Default
     private String orderResultPath = "/store/{slug}/checkout/result";
 
@@ -30,7 +32,26 @@ public class FrontendProperties {
     private String mpConnectResultPath = "/dashboard/settings/payments";
 
     public String buildOrderResultUrl(String slug, String paymentId, String outcome) {
-        String path = orderResultPath.replace("{slug}", slug != null ? slug : "");
+        String safeSlug = slug != null ? slug : "";
+        if (storeBaseUrlPattern != null && !storeBaseUrlPattern.isBlank()) {
+            String base = storeBaseUrlPattern.replace("{slug}", safeSlug);
+            while (base.endsWith("/")) {
+                base = base.substring(0, base.length() - 1);
+            }
+
+            String path = orderResultPath != null ? orderResultPath.replace("{slug}", safeSlug) : "";
+            if (orderResultPath != null && orderResultPath.startsWith("/store/")) {
+                if (path.startsWith("/store/" + safeSlug)) {
+                    path = path.substring(("/store/" + safeSlug).length());
+                }
+            }
+            if (!path.startsWith("/") && !path.isEmpty()) {
+                path = "/" + path;
+            }
+            return base + path + "?paymentId=" + paymentId + "&status=" + outcome;
+        }
+
+        String path = orderResultPath != null ? orderResultPath.replace("{slug}", safeSlug) : "";
         return normalizeBaseUrl() + path + "?paymentId=" + paymentId + "&status=" + outcome;
     }
 

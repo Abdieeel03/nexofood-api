@@ -5,6 +5,7 @@ import lat.nexofood.api.common.response.ErrorResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
@@ -13,6 +14,7 @@ import org.springframework.security.authentication.DisabledException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
@@ -50,8 +52,25 @@ public class GlobalExceptionHandler {
             PaymentGatewayException ex,
             HttpServletRequest req
     ) {
-        log.error("Payment gateway error (status={}): {}", ex.getGatewayStatus(), ex.getMessage());
-        return buildErrorResponse(HttpStatus.BAD_GATEWAY, ex.getMessage(), req);
+        HttpStatus status = resolvePaymentGatewayHttpStatus(ex.getGatewayStatus());
+        if (status.is5xxServerError()) {
+            log.error("Payment gateway error (gatewayStatus={}): {}", ex.getGatewayStatus(), ex.getMessage());
+        } else {
+            log.warn("Payment gateway rejected request (gatewayStatus={}): {}", ex.getGatewayStatus(), ex.getMessage());
+        }
+        return buildErrorResponse(status, ex.getMessage(), req);
+    }
+
+    private HttpStatus resolvePaymentGatewayHttpStatus(Integer gatewayStatus) {
+        if (gatewayStatus != null
+                && gatewayStatus >= 400
+                && gatewayStatus < 500
+                && gatewayStatus != 401
+                && gatewayStatus != 403
+                && gatewayStatus != 429) {
+            return HttpStatus.UNPROCESSABLE_CONTENT;
+        }
+        return HttpStatus.BAD_GATEWAY;
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)
@@ -167,6 +186,11 @@ public class GlobalExceptionHandler {
         return buildErrorResponse(HttpStatus.NOT_FOUND, "Recurso o ruta no encontrada", req);
     }
 
+    @ExceptionHandler(AsyncRequestNotUsableException.class)
+    public void handleAsyncRequestNotUsableException(AsyncRequestNotUsableException ex) {
+        log.debug("Cliente cerró la conexión asíncrona/SSE: {}", ex.getMessage());
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleGeneralException(
             Exception ex,
@@ -185,6 +209,7 @@ public class GlobalExceptionHandler {
 
         return ResponseEntity
                 .status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .contentType(MediaType.APPLICATION_JSON)
                 .body(error);
     }
 
@@ -198,6 +223,8 @@ public class GlobalExceptionHandler {
                 .method(req.getMethod())
                 .build();
 
-        return ResponseEntity.status(status).body(error);
+        return ResponseEntity.status(status)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(error);
     }
 }

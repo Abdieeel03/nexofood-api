@@ -112,6 +112,10 @@ public class Payment extends BaseEntity {
     @Column(name = "refund_reason", columnDefinition = "TEXT")
     private String refundReason;
 
+    @Column(name = "stock_reserved", nullable = false, columnDefinition = "BOOLEAN NOT NULL DEFAULT FALSE")
+    @Builder.Default
+    private Boolean stockReserved = false;
+
     @PrePersist
     @PreUpdate
     private void syncCustomerId() {

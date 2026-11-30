@@ -1,5 +1,6 @@
 package lat.nexofood.api.modules.store.application.service.tenant;
 
+import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.util.GeoUtils;
 import lat.nexofood.api.modules.store.application.usecase.tenant.UpdateTenantUseCase;
@@ -49,6 +50,17 @@ public class UpdateTenantService implements UpdateTenantUseCase {
         if (request.isActive() != null) tenant.setIsActive(request.isActive());
         if (request.openingTime() != null) tenant.setOpeningTime(request.openingTime());
         if (request.closingTime() != null) tenant.setClosingTime(request.closingTime());
+        if (request.deliveryEnabled() != null) tenant.setDeliveryEnabled(request.deliveryEnabled());
+        if (request.takeawayEnabled() != null) tenant.setTakeawayEnabled(request.takeawayEnabled());
+        if (request.dineInEnabled() != null) tenant.setDineInEnabled(request.dineInEnabled());
+
+        boolean deliveryEnabled = !Boolean.FALSE.equals(tenant.getDeliveryEnabled());
+        boolean takeawayEnabled = !Boolean.FALSE.equals(tenant.getTakeawayEnabled());
+        boolean dineInEnabled = !Boolean.FALSE.equals(tenant.getDineInEnabled());
+        if (!deliveryEnabled && !takeawayEnabled && !dineInEnabled) {
+            throw new BadRequestException(
+                    "Debe habilitar al menos una modalidad de atención (delivery, para llevar o consumo en local).");
+        }
 
         boolean hasSchedule = tenant.getOpeningTime() != null && tenant.getClosingTime() != null;
         LocalTime now = LocalTime.now();
@@ -56,9 +68,6 @@ public class UpdateTenantService implements UpdateTenantUseCase {
             tenant.setIsOpen(request.isOpen());
         } else if (hasSchedule) {
             tenant.syncOpenStatusWithSchedule(now);
-        }
-        if (hasSchedule && !tenant.isWithinOperatingHours(now)) {
-            tenant.setIsOpen(false);
         }
 
         Tenant updated = tenantRepository.save(tenant);
