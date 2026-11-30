@@ -69,6 +69,7 @@ mercadopago:
 app:
   frontend:
     base-url: ${FRONTEND_URL:http://localhost:5173}
+    store-base-url-pattern: ${FRONTEND_STORE_BASE_URL_PATTERN:}
     order-result-path: ${FRONTEND_ORDER_RESULT_PATH:/store/{slug}/checkout/result}
     subscription-result-path: ${FRONTEND_SUBSCRIPTION_RESULT_PATH:/dashboard/subscription/result}
     mp-connect-result-path: ${FRONTEND_MP_CONNECT_RESULT_PATH:/dashboard/settings/payments}

@@ -40,13 +40,13 @@ class FinancialDashboardServiceTest {
     private FinancialDashboardServiceImpl dashboardService;
 
     @Test
-    @DisplayName("Debe calcular correctamente Ganancia Bruta, Operativa, Neta, Márgenes y Markup sumando todos los ingresos de stock")
+    @DisplayName("Debe calcular correctamente Ganancia Bruta, Operativa, Neta, Márgenes y Markup usando solo el costo de unidades vendidas")
     void shouldCalculateAllFinancialMetricsAccurately() {
         UUID tenantId = UUID.randomUUID();
         LocalDate from = LocalDate.of(2026, 11, 1);
         LocalDate to = LocalDate.of(2026, 11, 26);
 
-        // Escenario: ventas netas S/ 21.19 + IGV S/ 3.81 y suma acumulada de ProductStockEntry.totalCost = S/ 10.00
+        // Escenario: ventas netas S/ 21.19 + IGV S/ 3.81, COGS de unidades vendidas = S/ 10.00 y compras de stock = S/ 50.00
         FinancialAnalyticsRepository.OrderFinancialTotalsProjection orderTotals =
                 new FinancialAnalyticsRepository.OrderFinancialTotalsProjection() {
                     @Override public Long getOrderCount() { return 1L; }
@@ -58,7 +58,7 @@ class FinancialDashboardServiceTest {
         FinancialAnalyticsRepository.OrderItemsCostTotalsProjection itemTotals =
                 new FinancialAnalyticsRepository.OrderItemsCostTotalsProjection() {
                     @Override public Long getUnitsSold() { return 1L; }
-                    @Override public BigDecimal getCostOfGoodsSold() { return BigDecimal.ZERO; }
+                    @Override public BigDecimal getCostOfGoodsSold() { return new BigDecimal("10.00"); }
                 };
 
         TenantExpenseRepository.ExpenseTypeSummaryProjection opExpense =
@@ -91,7 +91,7 @@ class FinancialDashboardServiceTest {
                 eq(tenantId), eq(OrderStatus.CANCELADO), eq(PaymentStatus.APPROVED), any(), any(), eq(true)))
                 .thenReturn(itemTotals);
         when(financialAnalyticsRepository.sumStockEntriesTotalCost(eq(tenantId), any(), any()))
-                .thenReturn(new BigDecimal("10.00"));
+                .thenReturn(new BigDecimal("50.00"));
         when(tenantExpenseRepository.sumByTypeForTenantAndPeriod(tenantId, from, to))
                 .thenReturn(List.of(opExpense, nonOpExpense, taxExpense));
         when(tenantExpenseRepository.sumByCategoryForTenantAndPeriod(tenantId, from, to))
@@ -106,6 +106,7 @@ class FinancialDashboardServiceTest {
         assertThat(summary.taxCollected()).isEqualByComparingTo("3.81");
         assertThat(summary.deliveryFeesCollected()).isEqualByComparingTo("5.00");
         assertThat(summary.costOfGoodsSold()).isEqualByComparingTo("10.00");
+        assertThat(summary.stockPurchasesCost()).isEqualByComparingTo("50.00");
         assertThat(summary.grossProfit()).isEqualByComparingTo("11.19");
         assertThat(summary.operatingExpenses()).isEqualByComparingTo("4.00");
         assertThat(summary.operatingProfit()).isEqualByComparingTo("7.19");
@@ -120,13 +121,13 @@ class FinancialDashboardServiceTest {
     }
 
     @Test
-    @DisplayName("Debe sumar el costo acumulado de múltiples entradas de stock incluso sin ventas previas y soportar fallback legado")
-    void shouldSumAllExistingStockEntriesAndFallbackForLegacyItems() {
+    @DisplayName("No debe cargar compras de stock no vendidas al costo de ventas ni generar pérdida artificial")
+    void shouldNotChargeUnsoldStockEntriesToCostOfGoodsSold() {
         UUID tenantId = UUID.randomUUID();
         LocalDate from = LocalDate.of(2026, 11, 1);
         LocalDate to = LocalDate.of(2026, 11, 30);
 
-        FinancialAnalyticsRepository.OrderItemsCostTotalsProjection fallbackItems =
+        FinancialAnalyticsRepository.OrderItemsCostTotalsProjection soldItems =
                 new FinancialAnalyticsRepository.OrderItemsCostTotalsProjection() {
                     @Override public Long getUnitsSold() { return 2L; }
                     @Override public BigDecimal getCostOfGoodsSold() { return new BigDecimal("15.00"); }
@@ -137,8 +138,8 @@ class FinancialDashboardServiceTest {
                 .thenReturn(null);
         when(financialAnalyticsRepository.aggregateOrderItemsCostTotals(
                 eq(tenantId), eq(OrderStatus.CANCELADO), eq(PaymentStatus.APPROVED), any(), any(), eq(true)))
-                .thenReturn(fallbackItems);
-        // 2 lotes ingresados (50.00 + 60.00 = 110.00) + 15.00 de producto legado sin entradas = 125.00
+                .thenReturn(soldItems);
+        // Ingreso de inventario de S/ 110.00 no debe sumarse al COGS si aún no se vende
         when(financialAnalyticsRepository.sumStockEntriesTotalCost(eq(tenantId), any(), any()))
                 .thenReturn(new BigDecimal("110.00"));
         when(tenantExpenseRepository.sumByTypeForTenantAndPeriod(tenantId, from, to)).thenReturn(List.of());
@@ -146,8 +147,9 @@ class FinancialDashboardServiceTest {
 
         FinancialSummaryResponse summary = dashboardService.getFinancialSummary(tenantId, from, to, true);
 
-        assertThat(summary.costOfGoodsSold()).isEqualByComparingTo("125.00");
-        assertThat(summary.grossProfit()).isEqualByComparingTo("-125.00");
+        assertThat(summary.costOfGoodsSold()).isEqualByComparingTo("15.00");
+        assertThat(summary.stockPurchasesCost()).isEqualByComparingTo("110.00");
+        assertThat(summary.grossProfit()).isEqualByComparingTo("-15.00");
     }
 
     @Test
@@ -177,11 +179,10 @@ class FinancialDashboardServiceTest {
     }
 
     @Test
-    @DisplayName("Debe calcular margen y markup por producto incluyendo productos con entradas de stock sin ventas aún")
-    void shouldCalculateProductMarginsIncludingUnsoldStockEntries() {
+    @DisplayName("Debe calcular margen y markup por producto únicamente para productos vendidos")
+    void shouldCalculateProductMarginsOnlyForSoldProducts() {
         UUID tenantId = UUID.randomUUID();
         UUID soldProductId = UUID.randomUUID();
-        UUID stockedOnlyProductId = UUID.randomUUID();
         LocalDate from = LocalDate.of(2026, 11, 1);
         LocalDate to = LocalDate.of(2026, 11, 26);
 
@@ -195,41 +196,19 @@ class FinancialDashboardServiceTest {
                     @Override public BigDecimal getTotalCost() { return new BigDecimal("20.00"); }
                 };
 
-        FinancialAnalyticsRepository.ProductStockEntryCostProjection soldEntryCost =
-                new FinancialAnalyticsRepository.ProductStockEntryCostProjection() {
-                    @Override public UUID getProductId() { return soldProductId; }
-                    @Override public String getProductName() { return "Hamburguesa Clásica"; }
-                    @Override public BigDecimal getTotalEntryCost() { return new BigDecimal("20.00"); }
-                };
-
-        FinancialAnalyticsRepository.ProductStockEntryCostProjection unsoldEntryCost =
-                new FinancialAnalyticsRepository.ProductStockEntryCostProjection() {
-                    @Override public UUID getProductId() { return stockedOnlyProductId; }
-                    @Override public String getProductName() { return "Papas Rústicas"; }
-                    @Override public BigDecimal getTotalEntryCost() { return new BigDecimal("35.00"); }
-                };
-
         when(financialAnalyticsRepository.aggregateProductMargins(
                 eq(tenantId), eq(OrderStatus.CANCELADO), eq(PaymentStatus.APPROVED), any(), any(), eq(true)))
                 .thenReturn(List.of(soldProj));
-        when(financialAnalyticsRepository.aggregateStockEntryCostsByProduct(eq(tenantId), any(), any()))
-                .thenReturn(List.of(soldEntryCost, unsoldEntryCost));
 
         List<ProductMarginResponse> result = dashboardService.getProductMargins(tenantId, from, to, true);
 
-        assertThat(result).hasSize(2);
+        assertThat(result).hasSize(1);
         ProductMarginResponse first = result.get(0);
         assertThat(first.productId()).isEqualTo(soldProductId);
         assertThat(first.totalCost()).isEqualByComparingTo("20.00");
         assertThat(first.grossProfit()).isEqualByComparingTo("22.38");
         assertThat(first.grossMarginPercentage()).isEqualByComparingTo("52.81");
         assertThat(first.markupPercentage()).isEqualByComparingTo("111.90");
-
-        ProductMarginResponse second = result.get(1);
-        assertThat(second.productId()).isEqualTo(stockedOnlyProductId);
-        assertThat(second.unitsSold()).isEqualTo(0L);
-        assertThat(second.totalCost()).isEqualByComparingTo("35.00");
-        assertThat(second.grossProfit()).isEqualByComparingTo("-35.00");
     }
 
     @Test

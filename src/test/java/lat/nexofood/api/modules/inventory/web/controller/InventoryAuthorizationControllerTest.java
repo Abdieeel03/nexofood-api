@@ -6,8 +6,10 @@ import lat.nexofood.api.common.response.PageResponse;
 import lat.nexofood.api.common.security.TenantAccessService;
 import lat.nexofood.api.modules.inventory.application.service.InventoryService;
 import lat.nexofood.api.modules.inventory.web.dto.request.ProductStockEntryRequest;
+import lat.nexofood.api.modules.inventory.web.dto.response.BulkReleaseReservationsResponse;
 import lat.nexofood.api.modules.inventory.web.dto.response.InventoryItemStatusResponse;
 import lat.nexofood.api.modules.inventory.web.dto.response.ProductStockEntryResponse;
+import lat.nexofood.api.modules.inventory.web.dto.response.StockReservationResponse;
 import lat.nexofood.api.modules.store.domain.TenantStaffRole;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -103,6 +105,16 @@ class InventoryAuthorizationControllerTest {
         assertThrows(AccessDeniedException.class, () ->
                 proxiedController.getStockEntries(tenantId, null, null, null, PageRequest.of(0, 20))
         );
+        UUID paymentId = UUID.randomUUID();
+        assertThrows(AccessDeniedException.class, () ->
+                proxiedController.getReservations(tenantId)
+        );
+        assertThrows(AccessDeniedException.class, () ->
+                proxiedController.releaseReservation(tenantId, paymentId)
+        );
+        assertThrows(AccessDeniedException.class, () ->
+                proxiedController.releaseReservations(tenantId, true)
+        );
 
         when(tenantAccessService.hasAnyRole(tenantId, TenantStaffRole.OWNER, TenantStaffRole.ADMIN))
                 .thenReturn(true);
@@ -116,6 +128,7 @@ class InventoryAuthorizationControllerTest {
                                 .lastUnitCost(new BigDecimal("7.50"))
                                 .totalEntriesCount(1L)
                                 .totalAccumulatedCost(new BigDecimal("75.00"))
+                                .reservedQuantity(2)
                                 .build()))
                         .page(0)
                         .size(20)
@@ -149,10 +162,38 @@ class InventoryAuthorizationControllerTest {
                         .build()
         );
 
+        when(inventoryService.getStockReservations(tenantId)).thenReturn(List.of(
+                StockReservationResponse.builder()
+                        .paymentId(paymentId)
+                        .mpOrderId("MP-1")
+                        .totalAmount(new BigDecimal("20.00"))
+                        .currency("PEN")
+                        .expired(false)
+                        .items(List.of())
+                        .build()
+        ));
+        when(inventoryService.releaseStockReservation(tenantId, paymentId)).thenReturn(
+                StockReservationResponse.builder()
+                        .paymentId(paymentId)
+                        .mpOrderId("MP-1")
+                        .totalAmount(new BigDecimal("20.00"))
+                        .currency("PEN")
+                        .expired(false)
+                        .items(List.of())
+                        .build()
+        );
+        when(inventoryService.releaseStockReservations(tenantId, true)).thenReturn(
+                BulkReleaseReservationsResponse.builder()
+                        .releasedCount(1)
+                        .restoredUnits(2)
+                        .build()
+        );
+
         mockMvc.perform(get("/api/v1/tenants/" + tenantId + "/inventory"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.content[0].currentStock").value(10))
-                .andExpect(jsonPath("$.data.content[0].totalAccumulatedCost").value(75.00));
+                .andExpect(jsonPath("$.data.content[0].totalAccumulatedCost").value(75.00))
+                .andExpect(jsonPath("$.data.content[0].reservedQuantity").value(2));
 
         mockMvc.perform(post("/api/v1/tenants/" + tenantId + "/inventory/entries")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -165,5 +206,19 @@ class InventoryAuthorizationControllerTest {
                         .queryParam("toDate", "2026-11-30"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true));
+
+        mockMvc.perform(get("/api/v1/tenants/" + tenantId + "/inventory/reservations"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].paymentId").value(paymentId.toString()));
+
+        mockMvc.perform(post("/api/v1/tenants/" + tenantId + "/inventory/reservations/" + paymentId + "/release"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.paymentId").value(paymentId.toString()));
+
+        mockMvc.perform(post("/api/v1/tenants/" + tenantId + "/inventory/reservations/release")
+                        .queryParam("onlyExpired", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.releasedCount").value(1))
+                .andExpect(jsonPath("$.data.restoredUnits").value(2));
     }
 }

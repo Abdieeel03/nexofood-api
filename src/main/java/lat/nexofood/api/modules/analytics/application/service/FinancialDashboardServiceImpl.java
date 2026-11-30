@@ -21,10 +21,8 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -67,14 +65,13 @@ public class FinancialDashboardServiceImpl implements FinancialDashboardService 
                         paidOnly
                 );
 
-        BigDecimal stockEntriesCost = scale2(
+        BigDecimal stockPurchasesCost = scale2(
                 financialAnalyticsRepository.sumStockEntriesTotalCost(
                         tenantId,
                         range.fromDateTime(),
                         range.toDateTimeExclusive()
                 )
         );
-        BigDecimal fallbackOrderItemsCost = scale2(itemTotals != null ? itemTotals.getCostOfGoodsSold() : null);
 
         long totalOrders = orderTotals != null && orderTotals.getOrderCount() != null ? orderTotals.getOrderCount() : 0L;
         long totalUnitsSold = itemTotals != null && itemTotals.getUnitsSold() != null ? itemTotals.getUnitsSold() : 0L;
@@ -83,7 +80,8 @@ public class FinancialDashboardServiceImpl implements FinancialDashboardService 
         BigDecimal taxCollected = scale2(orderTotals != null ? orderTotals.getTaxCollected() : null);
         BigDecimal deliveryFeesCollected = scale2(orderTotals != null ? orderTotals.getDeliveryFees() : null);
         BigDecimal grossSalesWithTax = netSales.add(taxCollected).setScale(2, RoundingMode.HALF_UP);
-        BigDecimal costOfGoodsSold = stockEntriesCost.add(fallbackOrderItemsCost).setScale(2, RoundingMode.HALF_UP);
+        // El costo de ventas siempre corresponde exclusivamente a las unidades vendidas en el periodo.
+        BigDecimal costOfGoodsSold = scale2(itemTotals != null ? itemTotals.getCostOfGoodsSold() : null);
 
         Map<ExpenseType, BigDecimal> expensesByType = new EnumMap<>(ExpenseType.class);
         for (TenantExpenseRepository.ExpenseTypeSummaryProjection row :
@@ -131,6 +129,7 @@ public class FinancialDashboardServiceImpl implements FinancialDashboardService 
                 .taxCollected(taxCollected)
                 .deliveryFeesCollected(deliveryFeesCollected)
                 .costOfGoodsSold(costOfGoodsSold)
+                .stockPurchasesCost(stockPurchasesCost)
                 .grossProfit(grossProfit)
                 .operatingExpenses(operatingExpenses)
                 .operatingProfit(operatingProfit)
@@ -165,21 +164,10 @@ public class FinancialDashboardServiceImpl implements FinancialDashboardService 
                         paidOnly
                 );
 
-        List<FinancialAnalyticsRepository.ProductStockEntryCostProjection> entryCosts =
-                financialAnalyticsRepository.aggregateStockEntryCostsByProduct(
-                        tenantId,
-                        range.fromDateTime(),
-                        range.toDateTimeExclusive()
-                );
-
         List<ProductMarginResponse> results = new ArrayList<>();
-        Set<UUID> seenProductIds = new HashSet<>();
 
         if (soldMargins != null) {
             for (FinancialAnalyticsRepository.ProductMarginProjection row : soldMargins) {
-                if (row.getProductId() != null) {
-                    seenProductIds.add(row.getProductId());
-                }
                 BigDecimal netSales = scale2(row.getNetSales());
                 BigDecimal taxCollected = scale2(row.getTaxCollected());
                 BigDecimal totalCost = scale2(row.getTotalCost());
@@ -196,27 +184,6 @@ public class FinancialDashboardServiceImpl implements FinancialDashboardService 
                         .grossMarginPercentage(calculatePercentage(grossProfit, netSales))
                         .markupPercentage(calculatePercentage(grossProfit, totalCost))
                         .build());
-            }
-        }
-
-        if (entryCosts != null) {
-            for (FinancialAnalyticsRepository.ProductStockEntryCostProjection entryRow : entryCosts) {
-                if (entryRow.getProductId() != null && !seenProductIds.contains(entryRow.getProductId())) {
-                    BigDecimal totalCost = scale2(entryRow.getTotalEntryCost());
-                    BigDecimal grossProfit = ZERO.subtract(totalCost).setScale(2, RoundingMode.HALF_UP);
-
-                    results.add(ProductMarginResponse.builder()
-                            .productId(entryRow.getProductId())
-                            .productName(entryRow.getProductName())
-                            .unitsSold(0L)
-                            .netSales(ZERO)
-                            .taxCollected(ZERO)
-                            .totalCost(totalCost)
-                            .grossProfit(grossProfit)
-                            .grossMarginPercentage(ZERO)
-                            .markupPercentage(calculatePercentage(grossProfit, totalCost))
-                            .build());
-                }
             }
         }
 

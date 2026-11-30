@@ -31,6 +31,7 @@ mercadopago:
 app:
   frontend:
     base-url: ${FRONTEND_URL}
+    store-base-url-pattern: ${FRONTEND_STORE_BASE_URL_PATTERN:}
   jwt:
     secret: ${JWT_SECRET}
     refresh-secret: ${JWT_SECRET_REFRESH}

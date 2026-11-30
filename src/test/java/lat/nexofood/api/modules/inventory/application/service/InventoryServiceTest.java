@@ -4,17 +4,30 @@ import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.response.PageResponse;
 import lat.nexofood.api.common.security.CurrentUserProvider;
+import lat.nexofood.api.modules.catalog.application.service.ProductStockService;
 import lat.nexofood.api.modules.catalog.domain.Category;
 import lat.nexofood.api.modules.catalog.domain.Product;
 import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductRepository;
+import lat.nexofood.api.modules.identity.domain.User;
+import lat.nexofood.api.modules.identity.infrastructure.repository.UserRepository;
 import lat.nexofood.api.modules.inventory.domain.ProductStock;
 import lat.nexofood.api.modules.inventory.domain.ProductStockEntry;
 import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockEntryRepository;
 import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockRepository;
 import lat.nexofood.api.modules.inventory.web.dto.request.ProductStockEntryRequest;
+import lat.nexofood.api.modules.inventory.web.dto.response.BulkReleaseReservationsResponse;
 import lat.nexofood.api.modules.inventory.web.dto.response.InventoryItemStatusResponse;
 import lat.nexofood.api.modules.inventory.web.dto.response.ProductStockEntryResponse;
+import lat.nexofood.api.modules.inventory.web.dto.response.StockReservationResponse;
 import lat.nexofood.api.modules.notification.application.service.NotificationService;
+import lat.nexofood.api.modules.order.application.dto.OrderDraft;
+import lat.nexofood.api.modules.order.application.dto.OrderDraftItem;
+import lat.nexofood.api.modules.order.domain.Order;
+import lat.nexofood.api.modules.payment.application.service.MercadoPagoOAuthService;
+import lat.nexofood.api.modules.payment.domain.Payment;
+import lat.nexofood.api.modules.payment.domain.PaymentStatus;
+import lat.nexofood.api.modules.payment.infrastructure.mercadopago.MercadoPagoClient;
+import lat.nexofood.api.modules.payment.infrastructure.repository.PaymentRepository;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -32,13 +45,17 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -57,6 +74,16 @@ class InventoryServiceTest {
     private CurrentUserProvider currentUserProvider;
     @Mock
     private NotificationService notificationService;
+    @Mock
+    private PaymentRepository paymentRepository;
+    @Mock
+    private ProductStockService productStockService;
+    @Mock
+    private UserRepository userRepository;
+    @Mock
+    private MercadoPagoClient mercadoPagoClient;
+    @Mock
+    private MercadoPagoOAuthService mercadoPagoOAuthService;
 
     private InventoryServiceImpl inventoryService;
     private UUID tenantId;
@@ -70,7 +97,12 @@ class InventoryServiceTest {
                 productStockRepository,
                 productStockEntryRepository,
                 currentUserProvider,
-                notificationService
+                notificationService,
+                paymentRepository,
+                productStockService,
+                userRepository,
+                mercadoPagoClient,
+                mercadoPagoOAuthService
         );
         tenantId = UUID.randomUUID();
         tenant = Tenant.builder().id(tenantId).name("Burger Bros").build();
@@ -242,6 +274,24 @@ class InventoryServiceTest {
         when(productStockEntryRepository.summarizeByTenantAndProductIds(eq(tenantId), eq(List.of(productId))))
                 .thenReturn(List.of(summary));
 
+        Payment activeReservation = Payment.builder()
+                .id(UUID.randomUUID())
+                .tenant(tenant)
+                .status(PaymentStatus.PENDING)
+                .stockReserved(true)
+                .order(null)
+                .checkoutSnapshot(OrderDraft.builder()
+                        .tenantId(tenantId)
+                        .items(List.of(OrderDraftItem.builder()
+                                .productId(productId)
+                                .productName("Chicha Morada")
+                                .quantity(4)
+                                .unitPrice(new BigDecimal("8.00"))
+                                .build()))
+                        .build())
+                .build();
+        when(paymentRepository.findActiveStockReservations(tenantId)).thenReturn(List.of(activeReservation));
+
         PageResponse<InventoryItemStatusResponse> statusPage = inventoryService.getInventoryStatus(
                 tenantId, null, null, null, PageRequest.of(0, 20)
         );
@@ -255,6 +305,7 @@ class InventoryServiceTest {
         assertThat(row.lastUnitCost()).isEqualByComparingTo("4.50");
         assertThat(row.totalEntriesCount()).isEqualTo(2L);
         assertThat(row.totalAccumulatedCost()).isEqualByComparingTo("131.00");
+        assertThat(row.reservedQuantity()).isEqualTo(4);
 
         assertThatThrownBy(() -> inventoryService.getStockEntries(
                 tenantId,
@@ -263,5 +314,226 @@ class InventoryServiceTest {
                 LocalDate.of(2026, 11, 10),
                 PageRequest.of(0, 20)
         )).isInstanceOf(BadRequestException.class);
+    }
+
+    @Test
+    @DisplayName("getStockReservations: lista reservas activas ordenadas con datos de cliente y fallback de nombre de producto")
+    void getStockReservationsListsActiveReservationsWithCustomerAndProductFallback() {
+        UUID customerId = UUID.randomUUID();
+        UUID productWithSnapshotName = UUID.randomUUID();
+        UUID productMissingSnapshotName = UUID.randomUUID();
+        UUID paymentId = UUID.randomUUID();
+
+        User customer = User.builder()
+                .id(customerId)
+                .fullName("Ana López")
+                .email("ana@example.com")
+                .phone("+51999111222")
+                .build();
+
+        Product fallbackProduct = Product.builder()
+                .id(productMissingSnapshotName)
+                .tenant(tenant)
+                .name("Papas Fritas")
+                .build();
+
+        OrderDraft draft = OrderDraft.builder()
+                .tenantId(tenantId)
+                .customerUserId(customerId)
+                .total(new BigDecimal("42.00"))
+                .items(List.of(
+                        OrderDraftItem.builder()
+                                .productId(productWithSnapshotName)
+                                .productName("Burger Clásica")
+                                .quantity(2)
+                                .unitPrice(new BigDecimal("15.00"))
+                                .build(),
+                        OrderDraftItem.builder()
+                                .productId(productMissingSnapshotName)
+                                .productName(" ")
+                                .quantity(1)
+                                .unitPrice(new BigDecimal("12.00"))
+                                .build()
+                ))
+                .build();
+
+        OffsetDateTime createdAt = OffsetDateTime.now().minusMinutes(40);
+        OffsetDateTime expiresAt = OffsetDateTime.now().minusMinutes(10);
+
+        Payment activePayment = Payment.builder()
+                .id(paymentId)
+                .tenant(tenant)
+                .customerId(customerId)
+                .mpOrderId("ORD-MP-123")
+                .status(PaymentStatus.PENDING)
+                .stockReserved(true)
+                .order(null)
+                .amount(new BigDecimal("42.00"))
+                .currency("PEN")
+                .expiresAt(expiresAt)
+                .checkoutSnapshot(draft)
+                .build();
+        activePayment.setCreatedAt(createdAt);
+
+        when(paymentRepository.findActiveStockReservations(tenantId)).thenReturn(List.of(activePayment));
+        when(userRepository.findAllById(any())).thenReturn(List.of(customer));
+        when(productRepository.findAllById(any())).thenReturn(List.of(fallbackProduct));
+
+        List<StockReservationResponse> reservations = inventoryService.getStockReservations(tenantId);
+
+        assertThat(reservations).hasSize(1);
+        StockReservationResponse dto = reservations.getFirst();
+        assertThat(dto.paymentId()).isEqualTo(paymentId);
+        assertThat(dto.mpOrderId()).isEqualTo("ORD-MP-123");
+        assertThat(dto.customerName()).isEqualTo("Ana López");
+        assertThat(dto.customerEmail()).isEqualTo("ana@example.com");
+        assertThat(dto.customerPhone()).isEqualTo("+51999111222");
+        assertThat(dto.totalAmount()).isEqualByComparingTo("42.00");
+        assertThat(dto.currency()).isEqualTo("PEN");
+        assertThat(dto.createdAt()).isEqualTo(createdAt);
+        assertThat(dto.expiresAt()).isEqualTo(expiresAt);
+        assertThat(dto.expired()).isTrue();
+        assertThat(dto.items()).hasSize(2);
+        assertThat(dto.items().get(0).productName()).isEqualTo("Burger Clásica");
+        assertThat(dto.items().get(1).productName()).isEqualTo("Papas Fritas");
+    }
+
+    @Test
+    @DisplayName("releaseStockReservation: restaura stock, pasa pago a CANCELED con stockReserved=false aunque falle MP")
+    void releaseStockReservationRestoresStockAndCancelsPaymentEvenIfMpFails() {
+        UUID paymentId = UUID.randomUUID();
+        UUID productId = UUID.randomUUID();
+        UUID customerId = UUID.randomUUID();
+        tenant.setMpAccessToken("seller-token-123");
+
+        Payment payment = Payment.builder()
+                .id(paymentId)
+                .tenant(tenant)
+                .customerId(customerId)
+                .mpOrderId("ORD-MP-FAIL")
+                .status(PaymentStatus.PENDING)
+                .stockReserved(true)
+                .order(null)
+                .amount(new BigDecimal("30.00"))
+                .currency("PEN")
+                .expiresAt(OffsetDateTime.now().plusMinutes(15))
+                .checkoutSnapshot(OrderDraft.builder()
+                        .tenantId(tenantId)
+                        .customerUserId(customerId)
+                        .items(List.of(OrderDraftItem.builder()
+                                .productId(productId)
+                                .productName("Burger Doble")
+                                .quantity(3)
+                                .unitPrice(new BigDecimal("10.00"))
+                                .build()))
+                        .build())
+                .build();
+
+        when(paymentRepository.findByIdForUpdate(paymentId)).thenReturn(Optional.of(payment));
+        when(mercadoPagoOAuthService.getValidAccessToken(tenant)).thenReturn("seller-token-123");
+        doThrow(new RuntimeException("MP sandbox timeout"))
+                .when(mercadoPagoClient).cancelOrder(eq("seller-token-123"), anyString(), eq("ORD-MP-FAIL"));
+        when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(userRepository.findAllById(any())).thenReturn(List.of());
+
+        StockReservationResponse response = inventoryService.releaseStockReservation(tenantId, paymentId);
+
+        verify(productStockService).restoreStock(tenantId, Map.of(productId, 3));
+        verify(paymentRepository).save(payment);
+        assertThat(payment.getStockReserved()).isFalse();
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.CANCELED);
+        assertThat(payment.getStatusDetail()).isEqualTo("released_by_merchant");
+        assertThat(response.paymentId()).isEqualTo(paymentId);
+        assertThat(response.items()).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("releaseStockReservation: lanza BadRequestException si la reserva ya fue procesada o liberada")
+    void releaseStockReservationGuardsAlreadyReleasedOrLinkedOrder() {
+        UUID releasedPaymentId = UUID.randomUUID();
+        Payment alreadyReleased = Payment.builder()
+                .id(releasedPaymentId)
+                .tenant(tenant)
+                .status(PaymentStatus.CANCELED)
+                .stockReserved(false)
+                .order(null)
+                .build();
+        when(paymentRepository.findByIdForUpdate(releasedPaymentId)).thenReturn(Optional.of(alreadyReleased));
+
+        assertThatThrownBy(() -> inventoryService.releaseStockReservation(tenantId, releasedPaymentId))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessage("Esta reserva ya fue procesada o liberada.");
+
+        UUID linkedPaymentId = UUID.randomUUID();
+        Payment linkedToOrder = Payment.builder()
+                .id(linkedPaymentId)
+                .tenant(tenant)
+                .status(PaymentStatus.PENDING)
+                .stockReserved(true)
+                .order(Order.builder().id(UUID.randomUUID()).build())
+                .build();
+        when(paymentRepository.findByIdForUpdate(linkedPaymentId)).thenReturn(Optional.of(linkedToOrder));
+
+        assertThatThrownBy(() -> inventoryService.releaseStockReservation(tenantId, linkedPaymentId))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessage("Esta reserva ya fue procesada o liberada.");
+
+        verify(productStockService, never()).restoreStock(any(), any());
+    }
+
+    @Test
+    @DisplayName("releaseStockReservations: con onlyExpired=true libera solo reservas vencidas y retorna conteo y unidades")
+    void releaseStockReservationsWithOnlyExpiredReleasesOnlyExpired() {
+        UUID expiredId = UUID.randomUUID();
+        UUID activeId = UUID.randomUUID();
+        UUID productA = UUID.randomUUID();
+        UUID productB = UUID.randomUUID();
+
+        Payment expiredPayment = Payment.builder()
+                .id(expiredId)
+                .tenant(tenant)
+                .status(PaymentStatus.PENDING)
+                .stockReserved(true)
+                .order(null)
+                .expiresAt(OffsetDateTime.now().minusMinutes(5))
+                .checkoutSnapshot(OrderDraft.builder()
+                        .tenantId(tenantId)
+                        .items(List.of(
+                                OrderDraftItem.builder().productId(productA).productName("A").quantity(2).build(),
+                                OrderDraftItem.builder().productId(productB).productName("B").quantity(3).build()
+                        ))
+                        .build())
+                .build();
+
+        Payment nonExpiredPayment = Payment.builder()
+                .id(activeId)
+                .tenant(tenant)
+                .status(PaymentStatus.PENDING)
+                .stockReserved(true)
+                .order(null)
+                .expiresAt(OffsetDateTime.now().plusMinutes(20))
+                .checkoutSnapshot(OrderDraft.builder()
+                        .tenantId(tenantId)
+                        .items(List.of(
+                                OrderDraftItem.builder().productId(productA).productName("A").quantity(1).build()
+                        ))
+                        .build())
+                .build();
+
+        when(paymentRepository.findActiveStockReservations(tenantId))
+                .thenReturn(List.of(expiredPayment, nonExpiredPayment));
+        when(paymentRepository.findByIdForUpdate(expiredId)).thenReturn(Optional.of(expiredPayment));
+        when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        BulkReleaseReservationsResponse result = inventoryService.releaseStockReservations(tenantId, true);
+
+        assertThat(result.releasedCount()).isEqualTo(1);
+        assertThat(result.restoredUnits()).isEqualTo(5);
+        verify(productStockService).restoreStock(tenantId, Map.of(productA, 2, productB, 3));
+        verify(paymentRepository, never()).findByIdForUpdate(activeId);
+        assertThat(expiredPayment.getStatus()).isEqualTo(PaymentStatus.CANCELED);
+        assertThat(expiredPayment.getStockReserved()).isFalse();
+        assertThat(nonExpiredPayment.getStatus()).isEqualTo(PaymentStatus.PENDING);
+        assertThat(nonExpiredPayment.getStockReserved()).isTrue();
     }
 }

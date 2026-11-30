@@ -18,5 +18,12 @@ public record InventoryItemStatusResponse(
         BigDecimal lastUnitCost,
         Long totalEntriesCount,
         BigDecimal totalAccumulatedCost,
-        OffsetDateTime updatedAt
-) {}
+        OffsetDateTime updatedAt,
+        Integer reservedQuantity
+) {
+    public InventoryItemStatusResponse {
+        if (reservedQuantity == null) {
+            reservedQuantity = 0;
+        }
+    }
+}

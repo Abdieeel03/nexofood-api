@@ -20,6 +20,7 @@ public record FinancialSummaryResponse(
         BigDecimal taxCollected,
         BigDecimal deliveryFeesCollected,
         BigDecimal costOfGoodsSold,
+        BigDecimal stockPurchasesCost,
         BigDecimal grossProfit,
         BigDecimal operatingExpenses,
         BigDecimal operatingProfit,

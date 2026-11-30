@@ -61,16 +61,7 @@ public interface FinancialAnalyticsRepository extends JpaRepository<Order, UUID>
     @Query("""
             SELECT
                 COALESCE(SUM(oi.quantity), 0) AS unitsSold,
-                COALESCE(SUM(
-                    CASE
-                        WHEN oi.product IS NULL OR NOT EXISTS (
-                            SELECT 1 FROM ProductStockEntry pse
-                            WHERE pse.product.id = oi.product.id
-                              AND pse.tenant.id = :tenantId
-                        ) THEN (oi.unitCost * oi.quantity)
-                        ELSE 0
-                    END
-                ), 0) AS costOfGoodsSold
+                COALESCE(SUM(oi.unitCost * oi.quantity), 0) AS costOfGoodsSold
             FROM OrderItem oi
             JOIN oi.order o
             WHERE o.tenant.id = :tenantId
@@ -102,21 +93,7 @@ public interface FinancialAnalyticsRepository extends JpaRepository<Order, UUID>
                 COALESCE(SUM(oi.quantity), 0) AS unitsSold,
                 COALESCE(SUM(oi.unitPrice * oi.quantity), 0) AS netSales,
                 COALESCE(SUM(oi.taxAmount), 0) AS taxCollected,
-                CASE
-                    WHEN p.id IS NOT NULL AND EXISTS (
-                        SELECT 1 FROM ProductStockEntry pseExists
-                        WHERE pseExists.product.id = p.id
-                          AND pseExists.tenant.id = :tenantId
-                    ) THEN (
-                        SELECT COALESCE(SUM(pse.totalCost), 0)
-                        FROM ProductStockEntry pse
-                        WHERE pse.product.id = p.id
-                          AND pse.tenant.id = :tenantId
-                          AND pse.createdAt >= :fromDateTime
-                          AND pse.createdAt < :toDateTimeExclusive
-                    )
-                    ELSE COALESCE(SUM(oi.unitCost * oi.quantity), 0)
-                END AS totalCost
+                COALESCE(SUM(oi.unitCost * oi.quantity), 0) AS totalCost
             FROM OrderItem oi
             JOIN oi.order o
             LEFT JOIN oi.product p

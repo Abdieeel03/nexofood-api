@@ -6,18 +6,32 @@ import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.response.PageResponse;
 import lat.nexofood.api.common.security.CurrentUserProvider;
+import lat.nexofood.api.modules.catalog.application.service.ProductStockService;
 import lat.nexofood.api.modules.catalog.domain.Product;
 import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductRepository;
+import lat.nexofood.api.modules.identity.domain.User;
+import lat.nexofood.api.modules.identity.infrastructure.repository.UserRepository;
 import lat.nexofood.api.modules.inventory.domain.ProductStock;
 import lat.nexofood.api.modules.inventory.domain.ProductStockEntry;
 import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockEntryRepository;
 import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockRepository;
 import lat.nexofood.api.modules.inventory.web.dto.request.ProductStockEntryRequest;
+import lat.nexofood.api.modules.inventory.web.dto.response.BulkReleaseReservationsResponse;
 import lat.nexofood.api.modules.inventory.web.dto.response.InventoryItemStatusResponse;
 import lat.nexofood.api.modules.inventory.web.dto.response.ProductStockEntryResponse;
+import lat.nexofood.api.modules.inventory.web.dto.response.StockReservationItemResponse;
+import lat.nexofood.api.modules.inventory.web.dto.response.StockReservationResponse;
 import lat.nexofood.api.modules.notification.application.service.NotificationService;
+import lat.nexofood.api.modules.order.application.dto.OrderDraft;
+import lat.nexofood.api.modules.order.application.dto.OrderDraftItem;
+import lat.nexofood.api.modules.payment.application.service.MercadoPagoOAuthService;
+import lat.nexofood.api.modules.payment.domain.Payment;
+import lat.nexofood.api.modules.payment.domain.PaymentStatus;
+import lat.nexofood.api.modules.payment.infrastructure.mercadopago.MercadoPagoClient;
+import lat.nexofood.api.modules.payment.infrastructure.repository.PaymentRepository;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.data.domain.Page;
@@ -34,16 +48,20 @@ import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
+@Slf4j
 @Service
 public class InventoryServiceImpl implements InventoryService {
 
     private static final BigDecimal ZERO = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+    private static final String RELEASED_BY_MERCHANT_DETAIL = "released_by_merchant";
 
     private final ProductRepository productRepository;
     private final TenantRepository tenantRepository;
@@ -51,6 +69,11 @@ public class InventoryServiceImpl implements InventoryService {
     private final ProductStockEntryRepository productStockEntryRepository;
     private final CurrentUserProvider currentUserProvider;
     private final NotificationService notificationService;
+    private final PaymentRepository paymentRepository;
+    private final ProductStockService productStockService;
+    private final UserRepository userRepository;
+    private final MercadoPagoClient mercadoPagoClient;
+    private final MercadoPagoOAuthService mercadoPagoOAuthService;
 
     @Autowired
     public InventoryServiceImpl(
@@ -59,7 +82,12 @@ public class InventoryServiceImpl implements InventoryService {
             ProductStockRepository productStockRepository,
             ProductStockEntryRepository productStockEntryRepository,
             @Autowired(required = false) CurrentUserProvider currentUserProvider,
-            @Autowired(required = false) NotificationService notificationService
+            @Autowired(required = false) NotificationService notificationService,
+            @Autowired(required = false) PaymentRepository paymentRepository,
+            @Autowired(required = false) ProductStockService productStockService,
+            @Autowired(required = false) UserRepository userRepository,
+            @Autowired(required = false) MercadoPagoClient mercadoPagoClient,
+            @Autowired(required = false) MercadoPagoOAuthService mercadoPagoOAuthService
     ) {
         this.productRepository = productRepository;
         this.tenantRepository = tenantRepository;
@@ -67,6 +95,34 @@ public class InventoryServiceImpl implements InventoryService {
         this.productStockEntryRepository = productStockEntryRepository;
         this.currentUserProvider = currentUserProvider;
         this.notificationService = notificationService;
+        this.paymentRepository = paymentRepository;
+        this.productStockService = productStockService;
+        this.userRepository = userRepository;
+        this.mercadoPagoClient = mercadoPagoClient;
+        this.mercadoPagoOAuthService = mercadoPagoOAuthService;
+    }
+
+    public InventoryServiceImpl(
+            ProductRepository productRepository,
+            TenantRepository tenantRepository,
+            ProductStockRepository productStockRepository,
+            ProductStockEntryRepository productStockEntryRepository,
+            CurrentUserProvider currentUserProvider,
+            NotificationService notificationService
+    ) {
+        this(
+                productRepository,
+                tenantRepository,
+                productStockRepository,
+                productStockEntryRepository,
+                currentUserProvider,
+                notificationService,
+                null,
+                null,
+                null,
+                null,
+                null
+        );
     }
 
     @Override
@@ -106,6 +162,7 @@ public class InventoryServiceImpl implements InventoryService {
 
         Map<UUID, ProductStock> stockByProductId = new HashMap<>();
         Map<UUID, ProductStockEntryRepository.ProductEntrySummaryProjection> summaryByProductId = new HashMap<>();
+        Map<UUID, Integer> reservedByProductId = new HashMap<>();
 
         if (!productIds.isEmpty()) {
             List<ProductStock> stocks = productStockRepository.findAllByTenantIdAndProductIdIn(tenantId, productIds);
@@ -125,6 +182,7 @@ public class InventoryServiceImpl implements InventoryService {
                     }
                 }
             }
+            reservedByProductId.putAll(computeReservedQuantitiesByProduct(tenantId));
         }
 
         Page<InventoryItemStatusResponse> mapped = productPage.map(product -> {
@@ -146,6 +204,7 @@ public class InventoryServiceImpl implements InventoryService {
             OffsetDateTime updatedAt = ps != null && ps.getUpdatedAt() != null
                     ? ps.getUpdatedAt()
                     : product.getUpdatedAt();
+            Integer reservedQuantity = reservedByProductId.getOrDefault(product.getId(), 0);
 
             return InventoryItemStatusResponse.builder()
                     .productId(product.getId())
@@ -159,11 +218,301 @@ public class InventoryServiceImpl implements InventoryService {
                     .totalEntriesCount(totalEntriesCount)
                     .totalAccumulatedCost(totalAccumulatedCost)
                     .updatedAt(updatedAt)
+                    .reservedQuantity(reservedQuantity)
                     .build();
         });
 
         return PageResponse.from(mapped);
     }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<StockReservationResponse> getStockReservations(UUID tenantId) {
+        if (paymentRepository == null || tenantId == null) {
+            return List.of();
+        }
+        List<Payment> activeReservations = paymentRepository.findActiveStockReservations(tenantId);
+        if (activeReservations == null || activeReservations.isEmpty()) {
+            return List.of();
+        }
+        List<Payment> filtered = activeReservations.stream()
+                .filter(this::isReleasableReservation)
+                .toList();
+        return toStockReservationResponses(tenantId, filtered);
+    }
+
+    @Override
+    @CacheEvict(value = "storefront_menu", allEntries = true)
+    @Transactional
+    public StockReservationResponse releaseStockReservation(UUID tenantId, UUID paymentId) {
+        if (paymentRepository == null) {
+            throw new ResourceNotFoundException("Reserva de pago no encontrada con ID: " + paymentId);
+        }
+        Payment locked = paymentRepository.findByIdForUpdate(paymentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Reserva de pago no encontrada con ID: " + paymentId));
+
+        if (locked.getTenant() == null || !tenantId.equals(locked.getTenant().getId())) {
+            throw new ResourceNotFoundException("Reserva de pago no encontrada para este restaurante: " + paymentId);
+        }
+
+        ReleaseOutcome outcome = releaseLockedReservation(locked, tenantId);
+        return toStockReservationResponses(tenantId, List.of(outcome.payment())).getFirst();
+    }
+
+    @Override
+    @CacheEvict(value = "storefront_menu", allEntries = true)
+    @Transactional
+    public BulkReleaseReservationsResponse releaseStockReservations(UUID tenantId, boolean onlyExpired) {
+        if (paymentRepository == null || tenantId == null) {
+            return BulkReleaseReservationsResponse.builder()
+                    .releasedCount(0)
+                    .restoredUnits(0)
+                    .build();
+        }
+
+        List<Payment> activeReservations = paymentRepository.findActiveStockReservations(tenantId);
+        if (activeReservations == null || activeReservations.isEmpty()) {
+            return BulkReleaseReservationsResponse.builder()
+                    .releasedCount(0)
+                    .restoredUnits(0)
+                    .build();
+        }
+
+        OffsetDateTime now = OffsetDateTime.now();
+        int releasedCount = 0;
+        int restoredUnits = 0;
+
+        for (Payment candidate : activeReservations) {
+            if (candidate == null || candidate.getId() == null || !isReleasableReservation(candidate)) {
+                continue;
+            }
+            if (onlyExpired && !isExpired(candidate, now)) {
+                continue;
+            }
+
+            Payment locked = paymentRepository.findByIdForUpdate(candidate.getId()).orElse(null);
+            if (locked == null
+                    || locked.getTenant() == null
+                    || !tenantId.equals(locked.getTenant().getId())
+                    || !isReleasableReservation(locked)) {
+                continue;
+            }
+            if (onlyExpired && !isExpired(locked, now)) {
+                continue;
+            }
+
+            ReleaseOutcome outcome = releaseLockedReservation(locked, tenantId);
+            releasedCount++;
+            restoredUnits += outcome.restoredUnits();
+        }
+
+        return BulkReleaseReservationsResponse.builder()
+                .releasedCount(releasedCount)
+                .restoredUnits(restoredUnits)
+                .build();
+    }
+
+    private ReleaseOutcome releaseLockedReservation(Payment payment, UUID tenantId) {
+        if (!isReleasableReservation(payment)) {
+            throw new BadRequestException("Esta reserva ya fue procesada o liberada.");
+        }
+
+        cancelMercadoPagoOrderBestEffort(payment);
+
+        Map<UUID, Integer> quantities = extractQuantitiesFromDraft(payment.getCheckoutSnapshot());
+        if (productStockService != null && !quantities.isEmpty()) {
+            productStockService.restoreStock(tenantId, quantities);
+        }
+
+        payment.setStockReserved(false);
+        payment.setStatus(PaymentStatus.CANCELED);
+        payment.setStatusDetail(RELEASED_BY_MERCHANT_DETAIL);
+        Payment saved = paymentRepository.save(payment);
+        Payment effectivePayment = saved != null ? saved : payment;
+
+        int restoredUnits = quantities.values().stream().mapToInt(Integer::intValue).sum();
+        return new ReleaseOutcome(effectivePayment, restoredUnits);
+    }
+
+    private void cancelMercadoPagoOrderBestEffort(Payment payment) {
+        if (payment == null
+                || payment.getMpOrderId() == null
+                || payment.getMpOrderId().isBlank()
+                || mercadoPagoClient == null
+                || mercadoPagoOAuthService == null) {
+            return;
+        }
+        Tenant tenant = payment.getTenant();
+        if (tenant == null || !tenant.isMercadoPagoConnected()) {
+            return;
+        }
+        try {
+            String accessToken = mercadoPagoOAuthService.getValidAccessToken(tenant);
+            if (accessToken != null && !accessToken.isBlank()) {
+                mercadoPagoClient.cancelOrder(accessToken, "release-" + payment.getId(), payment.getMpOrderId());
+            }
+        } catch (Exception ex) {
+            log.warn("No se pudo cancelar la orden {} en Mercado Pago al liberar la reserva {}: {}",
+                    payment.getMpOrderId(), payment.getId(), ex.getMessage());
+        }
+    }
+
+    private boolean isReleasableReservation(Payment payment) {
+        return payment != null
+                && payment.getStatus() == PaymentStatus.PENDING
+                && Boolean.TRUE.equals(payment.getStockReserved())
+                && payment.getOrder() == null;
+    }
+
+    private boolean isExpired(Payment payment, OffsetDateTime now) {
+        return payment != null
+                && payment.getExpiresAt() != null
+                && payment.getExpiresAt().isBefore(now);
+    }
+
+    private Map<UUID, Integer> computeReservedQuantitiesByProduct(UUID tenantId) {
+        Map<UUID, Integer> reservedByProductId = new HashMap<>();
+        if (paymentRepository == null || tenantId == null) {
+            return reservedByProductId;
+        }
+        List<Payment> activeReservations = paymentRepository.findActiveStockReservations(tenantId);
+        if (activeReservations == null) {
+            return reservedByProductId;
+        }
+        for (Payment reservation : activeReservations) {
+            if (!isReleasableReservation(reservation)) {
+                continue;
+            }
+            Map<UUID, Integer> quantities = extractQuantitiesFromDraft(reservation.getCheckoutSnapshot());
+            quantities.forEach((productId, qty) -> reservedByProductId.merge(productId, qty, Integer::sum));
+        }
+        return reservedByProductId;
+    }
+
+    private Map<UUID, Integer> extractQuantitiesFromDraft(OrderDraft draft) {
+        Map<UUID, Integer> quantities = new LinkedHashMap<>();
+        if (draft == null || draft.items() == null) {
+            return quantities;
+        }
+        for (OrderDraftItem item : draft.items()) {
+            if (item != null && item.productId() != null && item.quantity() != null && item.quantity() > 0) {
+                quantities.merge(item.productId(), item.quantity(), Integer::sum);
+            }
+        }
+        return quantities;
+    }
+
+    private List<StockReservationResponse> toStockReservationResponses(UUID tenantId, List<Payment> payments) {
+        if (payments == null || payments.isEmpty()) {
+            return List.of();
+        }
+
+        Set<UUID> customerIds = new LinkedHashSet<>();
+        Set<UUID> missingProductIds = new LinkedHashSet<>();
+
+        for (Payment payment : payments) {
+            UUID customerId = resolveCustomerId(payment);
+            if (customerId != null) {
+                customerIds.add(customerId);
+            }
+            OrderDraft draft = payment.getCheckoutSnapshot();
+            if (draft != null && draft.items() != null) {
+                for (OrderDraftItem item : draft.items()) {
+                    if (item != null
+                            && item.productId() != null
+                            && (item.productName() == null || item.productName().isBlank())) {
+                        missingProductIds.add(item.productId());
+                    }
+                }
+            }
+        }
+
+        Map<UUID, User> usersById = new HashMap<>();
+        if (userRepository != null && !customerIds.isEmpty()) {
+            List<User> users = userRepository.findAllById(customerIds);
+            if (users != null) {
+                for (User user : users) {
+                    if (user != null && user.getId() != null) {
+                        usersById.put(user.getId(), user);
+                    }
+                }
+            }
+        }
+
+        Map<UUID, String> productNamesById = new HashMap<>();
+        if (productRepository != null && !missingProductIds.isEmpty()) {
+            List<Product> products = productRepository.findAllById(missingProductIds);
+            if (products != null) {
+                for (Product product : products) {
+                    if (product != null
+                            && product.getId() != null
+                            && (product.getTenant() == null || tenantId.equals(product.getTenant().getId()))) {
+                        productNamesById.put(product.getId(), product.getName());
+                    }
+                }
+            }
+        }
+
+        OffsetDateTime now = OffsetDateTime.now();
+        List<StockReservationResponse> responses = new ArrayList<>(payments.size());
+
+        for (Payment payment : payments) {
+            UUID customerId = resolveCustomerId(payment);
+            User customer = customerId != null ? usersById.get(customerId) : null;
+            OrderDraft draft = payment.getCheckoutSnapshot();
+
+            List<StockReservationItemResponse> items = new ArrayList<>();
+            if (draft != null && draft.items() != null) {
+                for (OrderDraftItem item : draft.items()) {
+                    if (item == null) {
+                        continue;
+                    }
+                    String productName = (item.productName() != null && !item.productName().isBlank())
+                            ? item.productName()
+                            : (item.productId() != null ? productNamesById.get(item.productId()) : null);
+                    items.add(StockReservationItemResponse.builder()
+                            .productId(item.productId())
+                            .productName(productName)
+                            .quantity(item.quantity())
+                            .unitPrice(item.unitPrice())
+                            .build());
+                }
+            }
+
+            OffsetDateTime expiresAt = payment.getExpiresAt();
+            BigDecimal totalAmount = payment.getAmount() != null
+                    ? payment.getAmount()
+                    : (draft != null ? draft.total() : null);
+
+            responses.add(StockReservationResponse.builder()
+                    .paymentId(payment.getId())
+                    .mpOrderId(payment.getMpOrderId())
+                    .customerName(customer != null ? customer.getFullName() : null)
+                    .customerEmail(customer != null ? customer.getEmail() : null)
+                    .customerPhone(customer != null ? customer.getPhone() : null)
+                    .totalAmount(totalAmount)
+                    .currency(payment.getCurrency())
+                    .createdAt(payment.getCreatedAt())
+                    .expiresAt(expiresAt)
+                    .expired(isExpired(payment, now))
+                    .items(items)
+                    .build());
+        }
+
+        return responses;
+    }
+
+    private UUID resolveCustomerId(Payment payment) {
+        if (payment == null) {
+            return null;
+        }
+        if (payment.getCustomerId() != null) {
+            return payment.getCustomerId();
+        }
+        return payment.getCheckoutSnapshot() != null ? payment.getCheckoutSnapshot().customerUserId() : null;
+    }
+
+    private record ReleaseOutcome(Payment payment, int restoredUnits) {}
 
     @Override
     @CacheEvict(value = "storefront_menu", allEntries = true)

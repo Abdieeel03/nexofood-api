@@ -8,8 +8,10 @@ import lat.nexofood.api.common.response.ApiResponse;
 import lat.nexofood.api.common.response.PageResponse;
 import lat.nexofood.api.modules.inventory.application.service.InventoryService;
 import lat.nexofood.api.modules.inventory.web.dto.request.ProductStockEntryRequest;
+import lat.nexofood.api.modules.inventory.web.dto.response.BulkReleaseReservationsResponse;
 import lat.nexofood.api.modules.inventory.web.dto.response.InventoryItemStatusResponse;
 import lat.nexofood.api.modules.inventory.web.dto.response.ProductStockEntryResponse;
+import lat.nexofood.api.modules.inventory.web.dto.response.StockReservationResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
@@ -28,6 +30,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.List;
 import java.util.UUID;
 
 @RestController
@@ -106,6 +109,56 @@ public class InventoryController {
                         .success(true)
                         .message("Historial de ingresos de stock obtenido exitosamente")
                         .data(page)
+                        .build()
+        );
+    }
+
+    @GetMapping("/reservations")
+    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN)")
+    @Operation(summary = "Listar reservas de stock retenidas en checkout (solo OWNER o ADMIN)")
+    public ResponseEntity<ApiResponse<List<StockReservationResponse>>> getReservations(
+            @PathVariable UUID tenantId
+    ) {
+        List<StockReservationResponse> reservations = inventoryService.getStockReservations(tenantId);
+        return ResponseEntity.ok(
+                ApiResponse.<List<StockReservationResponse>>builder()
+                        .success(true)
+                        .message("Reservas de stock obtenidas exitosamente")
+                        .data(reservations)
+                        .build()
+        );
+    }
+
+    @PostMapping("/reservations/{paymentId}/release")
+    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN)")
+    @Operation(summary = "Liberar manualmente una reserva de stock retenida en checkout (solo OWNER o ADMIN)")
+    public ResponseEntity<ApiResponse<StockReservationResponse>> releaseReservation(
+            @PathVariable UUID tenantId,
+            @PathVariable UUID paymentId
+    ) {
+        StockReservationResponse released = inventoryService.releaseStockReservation(tenantId, paymentId);
+        return ResponseEntity.ok(
+                ApiResponse.<StockReservationResponse>builder()
+                        .success(true)
+                        .message("Reserva de stock liberada exitosamente")
+                        .data(released)
+                        .build()
+        );
+    }
+
+    @PostMapping("/reservations/release")
+    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN)")
+    @Operation(summary = "Liberar masivamente reservas de stock retenidas en checkout (solo OWNER o ADMIN)")
+    public ResponseEntity<ApiResponse<BulkReleaseReservationsResponse>> releaseReservations(
+            @PathVariable UUID tenantId,
+            @RequestParam(defaultValue = "false") boolean onlyExpired
+    ) {
+        BulkReleaseReservationsResponse result = inventoryService.releaseStockReservations(tenantId, onlyExpired);
+        return ResponseEntity.ok(
+                ApiResponse.<BulkReleaseReservationsResponse>builder()
+                        .success(true)
+                        .message("Reservas de stock liberadas exitosamente")
+                        .data(result)
                         .build()
         );
     }
