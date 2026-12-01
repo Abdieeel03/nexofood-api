@@ -121,10 +121,16 @@ app:
     pickup-buffer-minutes: ${TRACKING_PICKUP_BUFFER_MINUTES:3}
     dropoff-buffer-minutes: ${TRACKING_DROPOFF_BUFFER_MINUTES:2}
     min-eta-minutes: ${TRACKING_MIN_ETA_MINUTES:2}
-    min-ping-interval-seconds: ${TRACKING_MIN_PING_INTERVAL_SECONDS:1}
+    min-ping-interval-seconds: ${TRACKING_MIN_PING_INTERVAL_SECONDS:4}
     poll-interval-seconds: ${TRACKING_POLL_INTERVAL_SECONDS:15}
     stale-after-seconds: ${TRACKING_STALE_AFTER_SECONDS:60}
     max-plausible-speed-kmh: ${TRACKING_MAX_PLAUSIBLE_SPEED_KMH:150.0}
+    max-acceptable-accuracy-m: ${TRACKING_MAX_ACCEPTABLE_ACCURACY_M:150.0}
+    precise-accuracy-threshold-m: ${TRACKING_PRECISE_ACCURACY_THRESHOLD_M:50.0}
+    degraded-accuracy-threshold-m: ${TRACKING_DEGRADED_ACCURACY_THRESHOLD_M:80.0}
+    degraded-accuracy-window-seconds: ${TRACKING_DEGRADED_ACCURACY_WINDOW_SECONDS:60}
+    jump-recovery-window-seconds: ${TRACKING_JUMP_RECOVERY_WINDOW_SECONDS:60}
+    jump-recovery-radius-m: ${TRACKING_JUMP_RECOVERY_RADIUS_M:150.0}
     history-retention-days: ${TRACKING_HISTORY_RETENTION_DAYS:7}
     cleanup-cron: ${TRACKING_CLEANUP_CRON:0 30 3 * * *}
     webhook:

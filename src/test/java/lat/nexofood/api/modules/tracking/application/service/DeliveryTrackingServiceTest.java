@@ -438,5 +438,223 @@ class DeliveryTrackingServiceTest {
         assertEquals(DeliveryStatus.PENDIENTE_ASIGNACION, response.deliveryStatus());
         assertFalse(response.trackingActive());
     }
+
+    @Test
+    @DisplayName("updateDriverLocation: ignora suavemente lecturas imprecisas (accuracyM > 150m) sin envenenar el ancla")
+    void updateDriverLocationSoftIgnoresCoarseReadings() {
+        DeliveryTracking existing = DeliveryTracking.builder()
+                .orderId(order.getId())
+                .order(order)
+                .tenant(tenant)
+                .driver(driverUser)
+                .location(GeoUtils.createPoint(-12.1120, -77.0300))
+                .accuracyM(12.0)
+                .etaMinutes(7)
+                .remainingDistanceKm(new BigDecimal("1.20"))
+                .isActive(true)
+                .recordedAt(OffsetDateTime.now().minusSeconds(20))
+                .updatedAt(OffsetDateTime.now().minusSeconds(20))
+                .build();
+
+        when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
+        when(currentUserProvider.getCurrentUserId()).thenReturn(driverUser.getId());
+        when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
+                .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
+        when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
+                .thenReturn(Optional.of(existing));
+
+        DriverLocationUpdateRequest coarseRequest = DriverLocationUpdateRequest.builder()
+                .latitude(-12.0800)
+                .longitude(-77.0500)
+                .accuracyM(1800.0)
+                .build();
+
+        DeliveryTrackingResponse response = trackingService.updateDriverLocation(
+                tenant.getId(), order.getId(), coarseRequest
+        );
+
+        assertTrue(response.throttled());
+        assertEquals(-12.1120, response.driverLatitude());
+        assertEquals(-77.0300, response.driverLongitude());
+        verify(trackingRepository, never()).save(any());
+        verify(historyRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("updateDriverLocation: ignora regresión de precisión (> 80m) sobre un fix GPS preciso reciente (<= 50m)")
+    void updateDriverLocationSoftIgnoresDegradedAccuracyRegression() {
+        DeliveryTracking existing = DeliveryTracking.builder()
+                .orderId(order.getId())
+                .order(order)
+                .tenant(tenant)
+                .driver(driverUser)
+                .location(GeoUtils.createPoint(-12.1120, -77.0300))
+                .accuracyM(15.0)
+                .etaMinutes(7)
+                .remainingDistanceKm(new BigDecimal("1.20"))
+                .isActive(true)
+                .recordedAt(OffsetDateTime.now().minusSeconds(20))
+                .updatedAt(OffsetDateTime.now().minusSeconds(20))
+                .build();
+
+        when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
+        when(currentUserProvider.getCurrentUserId()).thenReturn(driverUser.getId());
+        when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
+                .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
+        when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
+                .thenReturn(Optional.of(existing));
+
+        DriverLocationUpdateRequest degradedRequest = DriverLocationUpdateRequest.builder()
+                .latitude(-12.1110)
+                .longitude(-77.0295)
+                .accuracyM(120.0)
+                .build();
+
+        DeliveryTrackingResponse response = trackingService.updateDriverLocation(
+                tenant.getId(), order.getId(), degradedRequest
+        );
+
+        assertTrue(response.throttled());
+        assertEquals(-12.1120, response.driverLatitude());
+        verify(trackingRepository, never()).save(any());
+        verify(historyRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("updateDriverLocation: acepta el primer GPS real del repartidor aunque esté lejos del local sembrado en onOrderDispatched")
+    void updateDriverLocationAcceptsFirstRealGpsOverSyntheticStoreSeed() {
+        DeliveryTracking storeSeed = DeliveryTracking.builder()
+                .orderId(order.getId())
+                .order(order)
+                .tenant(tenant)
+                .driver(driverUser)
+                .location(tenant.getLocation()) // Semilla sintética del local
+                .accuracyM(null)
+                .heading(null)
+                .speedKmh(null)
+                .isActive(true)
+                .recordedAt(OffsetDateTime.now().minusSeconds(60))
+                .updatedAt(OffsetDateTime.now().minusSeconds(60))
+                .build();
+
+        when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
+        when(currentUserProvider.getCurrentUserId()).thenReturn(driverUser.getId());
+        when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
+                .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
+        when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
+                .thenReturn(Optional.of(storeSeed));
+        when(trackingRepository.save(any(DeliveryTracking.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(historyRepository.save(any(DeliveryLocationHistory.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        // Repartidor real en parque a ~3.8 km del local
+        DriverLocationUpdateRequest realGps = DriverLocationUpdateRequest.builder()
+                .latitude(-12.0850)
+                .longitude(-77.0350)
+                .accuracyM(10.0)
+                .speedKmh(5.0)
+                .build();
+
+        DeliveryTrackingResponse response = trackingService.updateDriverLocation(
+                tenant.getId(), order.getId(), realGps
+        );
+
+        assertFalse(response.throttled());
+        assertEquals(-12.0850, response.driverLatitude());
+        assertEquals(-77.0350, response.driverLongitude());
+        verify(trackingRepository).save(any(DeliveryTracking.class));
+        verify(historyRepository).save(any(DeliveryLocationHistory.class));
+    }
+
+    @Test
+    @DisplayName("updateDriverLocation: permite re-anclar cuando mejora drásticamente la precisión respecto a una fila imprecisa previa")
+    void updateDriverLocationAllowsSnapOnDramaticAccuracyImprovement() {
+        DeliveryTracking coarseAnchor = DeliveryTracking.builder()
+                .orderId(order.getId())
+                .order(order)
+                .tenant(tenant)
+                .driver(driverUser)
+                .location(GeoUtils.createPoint(-12.1191, -77.0282))
+                .accuracyM(600.0)
+                .isActive(true)
+                .recordedAt(OffsetDateTime.now().minusSeconds(60))
+                .updatedAt(OffsetDateTime.now().minusSeconds(60))
+                .build();
+
+        when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
+        when(currentUserProvider.getCurrentUserId()).thenReturn(driverUser.getId());
+        when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
+                .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
+        when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
+                .thenReturn(Optional.of(coarseAnchor));
+        when(trackingRepository.save(any(DeliveryTracking.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(historyRepository.save(any(DeliveryLocationHistory.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        DriverLocationUpdateRequest preciseFix = DriverLocationUpdateRequest.builder()
+                .latitude(-12.0850)
+                .longitude(-77.0350)
+                .accuracyM(12.0)
+                .build();
+
+        DeliveryTrackingResponse response = trackingService.updateDriverLocation(
+                tenant.getId(), order.getId(), preciseFix
+        );
+
+        assertFalse(response.throttled());
+        assertEquals(-12.0850, response.driverLatitude());
+        verify(trackingRepository).save(any(DeliveryTracking.class));
+    }
+
+    @Test
+    @DisplayName("updateDriverLocation: rechaza salto inverosímil aislado pero recupera el ancla tras 2 pings precisos consistentes")
+    void updateDriverLocationRejectsSingleJumpAndRecoversOnSecondConsistentPing() {
+        DeliveryTracking poisonedAnchor = DeliveryTracking.builder()
+                .orderId(order.getId())
+                .order(order)
+                .tenant(tenant)
+                .driver(driverUser)
+                .location(GeoUtils.createPoint(-12.1191, -77.0282))
+                .accuracyM(15.0)
+                .isActive(true)
+                .recordedAt(OffsetDateTime.now().minusSeconds(20))
+                .updatedAt(OffsetDateTime.now().minusSeconds(20))
+                .build();
+
+        when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
+        when(currentUserProvider.getCurrentUserId()).thenReturn(driverUser.getId());
+        when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
+                .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
+        when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
+                .thenReturn(Optional.of(poisonedAnchor));
+        when(trackingRepository.save(any(DeliveryTracking.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(historyRepository.save(any(DeliveryLocationHistory.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        // 1er ping en la nueva ubicación (~3.8 km en 20s) -> rechazado con 400
+        DriverLocationUpdateRequest firstPing = DriverLocationUpdateRequest.builder()
+                .latitude(-12.0850)
+                .longitude(-77.0350)
+                .accuracyM(12.0)
+                .build();
+        BadRequestException ex = assertThrows(BadRequestException.class, () ->
+                trackingService.updateDriverLocation(tenant.getId(), order.getId(), firstPing)
+        );
+        assertTrue(ex.getMessage().contains("salto inverosímil"));
+        verify(trackingRepository, never()).save(any());
+
+        // 2do ping consistente (~25m del primero, dentro de la ventana de recuperación) -> aceptado y re-anclado
+        DriverLocationUpdateRequest secondPing = DriverLocationUpdateRequest.builder()
+                .latitude(-12.0852)
+                .longitude(-77.0351)
+                .accuracyM(10.0)
+                .build();
+        DeliveryTrackingResponse recovered = trackingService.updateDriverLocation(
+                tenant.getId(), order.getId(), secondPing
+        );
+
+        assertFalse(recovered.throttled());
+        assertEquals(-12.0852, recovered.driverLatitude());
+        assertEquals(-77.0351, recovered.driverLongitude());
+        verify(trackingRepository).save(any(DeliveryTracking.class));
+        verify(historyRepository).save(any(DeliveryLocationHistory.class));
+    }
 }
 
