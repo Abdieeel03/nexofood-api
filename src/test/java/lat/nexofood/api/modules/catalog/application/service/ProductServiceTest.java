@@ -338,4 +338,110 @@ class ProductServiceTest {
         assertEquals(1, pageResponse.totalElements());
         verify(productRepository).findAll(any(Specification.class), eq(expectedPageable));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    @DisplayName("findAllByTenant: calcula margin y marginPercentage descontando impuesto cuando taxInclusive es true")
+    void findAllCalculatesNetMarginWithInclusiveTax() {
+        Pageable pageable = PageRequest.of(0, 10);
+        Tax igvInclusive = Tax.builder()
+                .id(UUID.randomUUID())
+                .tenant(tenant)
+                .name("IGV 18%")
+                .rate(new BigDecimal("18.00"))
+                .isInclusive(true)
+                .isActive(true)
+                .build();
+
+        // price = 25.00, taxInclusive = true (18%) -> neto = 21.19, cost = 10.00 -> margin = 11.19, marginPercentage = 52.81
+        Product productWithInclusiveTax = Product.builder()
+                .id(UUID.randomUUID())
+                .tenant(tenant)
+                .tax(igvInclusive)
+                .name("Bowl Especial")
+                .cost(new BigDecimal("10.00"))
+                .stock(10)
+                .isAvailable(true)
+                .prices(List.of(ProductPrice.builder()
+                        .name("Precio Base")
+                        .price(new BigDecimal("25.00"))
+                        .isBase(true)
+                        .isActive(true)
+                        .build()))
+                .build();
+
+        when(productRepository.findAll(any(Specification.class), eq(pageable)))
+                .thenReturn(new PageImpl<>(List.of(productWithInclusiveTax), pageable, 1));
+
+        PageResponse<ProductResponse> pageResponse = productService.findAllByTenant(
+                tenantId, null, null, null, pageable
+        );
+
+        ProductResponse item = pageResponse.content().getFirst();
+        assertEquals(new BigDecimal("25.00"), item.price());
+        assertEquals(new BigDecimal("10.00"), item.cost());
+        assertEquals(new BigDecimal("11.19"), item.margin());
+        assertEquals(new BigDecimal("52.81"), item.marginPercentage());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    @DisplayName("findAllByTenant: calcula margin sin descontar impuesto cuando taxInclusive es false y evita división por cero")
+    void findAllCalculatesMarginWithoutInclusiveTaxAndHandlesZeroPrice() {
+        Pageable pageable = PageRequest.of(0, 10);
+        Tax taxExclusive = Tax.builder()
+                .id(UUID.randomUUID())
+                .tenant(tenant)
+                .name("IGV 18%")
+                .rate(new BigDecimal("18.00"))
+                .isInclusive(false)
+                .isActive(true)
+                .build();
+
+        Product exclusiveProduct = Product.builder()
+                .id(UUID.randomUUID())
+                .tenant(tenant)
+                .tax(taxExclusive)
+                .name("Pizza")
+                .cost(new BigDecimal("60.00"))
+                .stock(5)
+                .isAvailable(true)
+                .prices(List.of(ProductPrice.builder()
+                        .name("Precio Base")
+                        .price(new BigDecimal("100.00"))
+                        .isBase(true)
+                        .isActive(true)
+                        .build()))
+                .build();
+
+        Product zeroPriceProduct = Product.builder()
+                .id(UUID.randomUUID())
+                .tenant(tenant)
+                .name("Muestra Gratis")
+                .cost(new BigDecimal("10.00"))
+                .stock(5)
+                .isAvailable(true)
+                .prices(List.of(ProductPrice.builder()
+                        .name("Precio Base")
+                        .price(new BigDecimal("0.00"))
+                        .isBase(true)
+                        .isActive(true)
+                        .build()))
+                .build();
+
+        when(productRepository.findAll(any(Specification.class), eq(pageable)))
+                .thenReturn(new PageImpl<>(List.of(exclusiveProduct, zeroPriceProduct), pageable, 2));
+
+        PageResponse<ProductResponse> pageResponse = productService.findAllByTenant(
+                tenantId, null, null, null, pageable
+        );
+
+        ProductResponse exclusiveItem = pageResponse.content().get(0);
+        assertEquals(new BigDecimal("40.00"), exclusiveItem.margin());
+        assertEquals(new BigDecimal("40.00"), exclusiveItem.marginPercentage());
+
+        ProductResponse zeroItem = pageResponse.content().get(1);
+        assertEquals(new BigDecimal("-10.00"), zeroItem.margin());
+        assertEquals(new BigDecimal("0.00"), zeroItem.marginPercentage());
+    }
 }
