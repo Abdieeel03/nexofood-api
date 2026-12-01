@@ -19,11 +19,19 @@ spring:
       connection-timeout: 20000
       idle-timeout: 300000
       max-lifetime: 1800000
+      data-source-properties:
+        reWriteBatchedInserts: true
+        prepareThreshold: 3
   jpa:
     open-in-view: false
     properties:
       hibernate:
         dialect: org.hibernate.dialect.PostgreSQLDialect
+        default_batch_fetch_size: 50
+        jdbc:
+          batch_size: 25
+        order_inserts: true
+        order_updates: true
   jackson:
     deserialization:
       fail-on-unknown-properties: true

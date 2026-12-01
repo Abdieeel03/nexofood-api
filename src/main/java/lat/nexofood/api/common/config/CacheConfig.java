@@ -22,6 +22,9 @@ public class CacheConfig {
     public static final String CACHE_STOREFRONT_CATEGORIES = "storefront_categories";
     public static final String CACHE_SUBSCRIPTION_PLANS = "subscription_plans";
     public static final String CACHE_DOCUMENT_LOOKUP = "document_lookup";
+    public static final String CACHE_AUTH_USER_DETAILS = "auth_user_details";
+    public static final String CACHE_TENANT_ACCESS_ROLE = "tenant_access_role";
+    public static final String CACHE_TENANT_ID_BY_SLUG = "tenant_id_by_slug";
 
     @Bean
     public CacheManager cacheManager() {
@@ -63,6 +66,36 @@ public class CacheConfig {
                 Caffeine.newBuilder()
                         .maximumSize(2000)
                         .expireAfterWrite(12, TimeUnit.HOURS)
+                        .recordStats()
+                        .build()
+        );
+
+        // Detalles de autenticación JWT por email (60s TTL, invalidado al mutar User)
+        cacheManager.registerCustomCache(
+                CACHE_AUTH_USER_DETAILS,
+                Caffeine.newBuilder()
+                        .maximumSize(5000)
+                        .expireAfterWrite(60, TimeUnit.SECONDS)
+                        .recordStats()
+                        .build()
+        );
+
+        // Rol efectivo de staff/owner por tenantId:userId (60s TTL, invalidado al mutar TenantMember/Tenant)
+        cacheManager.registerCustomCache(
+                CACHE_TENANT_ACCESS_ROLE,
+                Caffeine.newBuilder()
+                        .maximumSize(10000)
+                        .expireAfterWrite(60, TimeUnit.SECONDS)
+                        .recordStats()
+                        .build()
+        );
+
+        // Resolución rápida slug -> tenantId en TenantContextFilter (5 min TTL, invalidado al mutar Tenant)
+        cacheManager.registerCustomCache(
+                CACHE_TENANT_ID_BY_SLUG,
+                Caffeine.newBuilder()
+                        .maximumSize(1000)
+                        .expireAfterWrite(5, TimeUnit.MINUTES)
                         .recordStats()
                         .build()
         );

@@ -22,4 +22,16 @@ public class ApplicationContextProvider implements ApplicationContextAware {
     public static <T> T getBean(Class<T> beanClass) {
         return context.getBean(beanClass);
     }
+
+    public static <T> T getBeanIfAvailable(Class<T> beanClass) {
+        ApplicationContext ctx = context;
+        if (ctx == null) {
+            return null;
+        }
+        try {
+            return ctx.getBeanProvider(beanClass).getIfAvailable();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
 }
