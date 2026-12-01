@@ -503,7 +503,7 @@ class OrderServiceTest {
         assertNotNull(assigned.estimatedDeliveryMinutes());
         assertTrue(assigned.estimatedDeliveryMinutes() > 0);
         assertEquals(
-                "Tu pedido estará en tu casa en ~" + assigned.estimatedDeliveryMinutes() + " min",
+                "Tu pedido está listo, el repartidor va camino al local",
                 assigned.etaMessage()
         );
     }

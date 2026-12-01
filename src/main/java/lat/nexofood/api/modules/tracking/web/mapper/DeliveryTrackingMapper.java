@@ -122,7 +122,7 @@ public class DeliveryTrackingMapper {
                 .etaMinMinutes(etaMin)
                 .etaMaxMinutes(etaMax)
                 .estimatedArrivalAt(order.getEstimatedArrivalAt())
-                .etaMessage(resolveEtaMessage(order, etaMinutes))
+                .etaMessage(OrderMapper.resolveTrackingEtaMessage(order, driver, etaMinutes))
                 .trackingActive(trackingActive)
                 .stale(stale)
                 .throttled(throttled)
@@ -132,25 +132,6 @@ public class DeliveryTrackingMapper {
                 .deliveredAt(order.getDeliveredAt())
                 .routeHistory(routePoints)
                 .build();
-    }
-
-    private String resolveEtaMessage(Order order, Integer etaMinutes) {
-        if (order.getStatus() == OrderStatus.ENTREGADO) {
-            return "Tu pedido ha sido entregado";
-        }
-        if (order.getStatus() == OrderStatus.CANCELADO) {
-            return "Tu pedido fue cancelado";
-        }
-        if (etaMinutes != null && etaMinutes > 0) {
-            return "Tu pedido estará en tu casa en ~" + etaMinutes + " min";
-        }
-        return switch (order.getStatus()) {
-            case PENDIENTE -> "Tu pedido está pendiente de confirmación";
-            case EN_PREPARACION -> "Tu pedido se está preparando en cocina";
-            case LISTO_PARA_ENTREGA -> "Tu pedido está listo y esperando al repartidor";
-            case EN_CAMINO -> "El repartidor está en camino a tu domicilio";
-            default -> null;
-        };
     }
 }
 
