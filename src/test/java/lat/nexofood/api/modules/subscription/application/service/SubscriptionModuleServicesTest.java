@@ -128,11 +128,10 @@ class SubscriptionModuleServicesTest {
     }
 
     @Test
-    @DisplayName("SubscriptionService.startTrial: inicia trial tomando usuario del token JWT y delega cobro diferido con tarjeta")
+    @DisplayName("SubscriptionService.startTrial: inicia trial sin método de pago tomando usuario del token JWT")
     void startsTrialUsingAuthenticatedUser() {
         UUID userId = UUID.randomUUID();
         UUID planId = UUID.randomUUID();
-        OffsetDateTime now = OffsetDateTime.now();
 
         User user = User.builder().id(userId).email("chef@nexofood.lat").build();
         SubscriptionPlan plan = SubscriptionPlan.builder()
@@ -145,25 +144,23 @@ class SubscriptionModuleServicesTest {
                 .isActive(true)
                 .build();
 
-        SubscriptionResponse expected = SubscriptionResponse.builder()
-                .id(UUID.randomUUID())
-                .userId(userId)
-                .plan(planMapper.toResponse(plan))
-                .status(SubscriptionStatus.TRIAL)
-                .startDate(now)
-                .endDate(now.plusDays(14))
-                .build();
-
         when(currentUserProvider.getCurrentUser()).thenReturn(user);
         when(subscriptionRepository.existsByUserIdAndStatusIn(eq(userId), any())).thenReturn(false);
         when(subscriptionRepository.existsByUserIdAndTrialUsedTrue(userId)).thenReturn(false);
+        when(subscriptionRepository.findFirstByUserIdAndStatusInOrderByCreatedAtDesc(eq(userId), any()))
+                .thenReturn(Optional.empty());
         when(planRepository.findById(planId)).thenReturn(Optional.of(plan));
-        when(subscriptionBillingService.startTrialWithCard(user, plan, "tok_card_123", null)).thenReturn(expected);
+        when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> {
+            Subscription saved = inv.getArgument(0);
+            if (saved.getId() == null) {
+                saved.setId(UUID.randomUUID());
+            }
+            return saved;
+        });
 
         SubscriptionResponse response = subscriptionService.startTrial(
                 SubscriptionCreateRequest.builder()
                         .planId(planId)
-                        .cardTokenId("tok_card_123")
                         .build()
         );
 
@@ -172,6 +169,7 @@ class SubscriptionModuleServicesTest {
         assertEquals(SubscriptionStatus.TRIAL, response.status());
         assertEquals("Plan Emprendedor", response.plan().name());
         assertTrue(response.endDate().isAfter(response.startDate()));
+        verifyNoInteractions(subscriptionBillingService);
     }
 
     @Test
@@ -196,7 +194,6 @@ class SubscriptionModuleServicesTest {
         assertThrows(BadRequestException.class, () -> subscriptionService.startTrial(
                 SubscriptionCreateRequest.builder()
                         .planId(planId)
-                        .cardTokenId("tok_card_123")
                         .build()
         ));
     }

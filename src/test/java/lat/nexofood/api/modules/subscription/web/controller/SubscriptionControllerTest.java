@@ -5,8 +5,10 @@ import lat.nexofood.api.modules.subscription.application.service.subscription.Su
 import lat.nexofood.api.modules.subscription.application.service.subscription.SubscriptionService;
 import lat.nexofood.api.modules.subscription.domain.SubscriptionStatus;
 import lat.nexofood.api.modules.subscription.web.dto.request.SubscriptionCheckoutRequest;
+import lat.nexofood.api.modules.subscription.web.dto.request.SubscriptionCreateRequest;
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionCheckoutResponse;
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionPaymentConfigResponse;
+import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -189,5 +191,39 @@ class SubscriptionControllerTest {
                 .andExpect(status().isBadRequest());
 
         verify(subscriptionBillingService, never()).startCheckout(any(SubscriptionCheckoutRequest.class));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/subscriptions: inicia período de prueba sin método de pago enviando solo planId")
+    void startTrialAllowsPlanIdWithoutPaymentMethod() throws Exception {
+        UUID planId = UUID.randomUUID();
+        UUID subscriptionId = UUID.randomUUID();
+
+        when(subscriptionService.startTrial(any(SubscriptionCreateRequest.class))).thenReturn(
+                SubscriptionResponse.builder()
+                        .id(subscriptionId)
+                        .status(SubscriptionStatus.TRIAL)
+                        .build()
+        );
+
+        String payload = """
+                {
+                  "planId": "%s"
+                }
+                """.formatted(planId);
+
+        mockMvc.perform(post("/api/v1/subscriptions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.id").value(subscriptionId.toString()))
+                .andExpect(jsonPath("$.data.status").value("TRIAL"));
+
+        verify(subscriptionService).startTrial(
+                SubscriptionCreateRequest.builder()
+                        .planId(planId)
+                        .build()
+        );
     }
 }
