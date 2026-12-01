@@ -49,7 +49,9 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
@@ -79,6 +81,13 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
 
     @Value("${app.tracking.webhook.secret:dev-tracking-webhook-secret}")
     private String webhookSecret = "dev-tracking-webhook-secret";
+
+    private static final double SYNTHETIC_SEED_MATCH_KM = 0.01;
+    private static final int MAX_PENDING_JUMP_CANDIDATES = 500;
+
+    private final Map<UUID, PendingJumpCandidate> pendingJumpCandidates = new ConcurrentHashMap<>();
+
+    private record PendingJumpCandidate(Point location, OffsetDateTime recordedAt) {}
 
     public DeliveryTrackingServiceImpl(
             DeliveryTrackingRepository trackingRepository,
@@ -220,6 +229,11 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
         OffsetDateTime now = OffsetDateTime.now();
         DeliveryTracking existing = trackingRepository.findByOrderIdAndTenantId(orderId, tenantId).orElse(null);
 
+        if (isCoarseReading(request.accuracyM())) {
+            // Lectura demasiado imprecisa (torre celular/IP): ignoramos suavemente para no envenenar el ancla ni generar errores en UI
+            return trackingMapper.toResponse(order, existing, Collections.emptyList(), true, true);
+        }
+
         if (existing != null && existing.getRecordedAt() != null) {
             long elapsedSeconds = Duration.between(existing.getRecordedAt(), now).getSeconds();
             if (elapsedSeconds >= 0 && elapsedSeconds < properties.getMinPingIntervalSeconds()) {
@@ -227,18 +241,45 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
                 return trackingMapper.toResponse(order, existing, Collections.emptyList(), true, true);
             }
 
-            if (existing.getLocation() != null && elapsedSeconds > 0) {
+            if (isDegradedAccuracyRegression(existing, request.accuracyM(), elapsedSeconds)) {
+                // Evita que una lectura degradada sobrescriba una posición GPS precisa reciente y provoque deriva en el mapa
+                return trackingMapper.toResponse(order, existing, Collections.emptyList(), true, true);
+            }
+
+            if (existing.getLocation() != null && elapsedSeconds > 0 && !isSyntheticInitialSeed(order, existing)) {
                 double jumpKm = GeoUtils.calculateDistanceKm(existing.getLocation(), currentPoint);
-                double impliedSpeedKmh = (jumpKm / elapsedSeconds) * 3600.0;
-                // Solo rechazamos si el salto supera 0.25 km (para tolerar jitter GPS en reposo) y excede la velocidad máxima
-                if (jumpKm > 0.25 && impliedSpeedKmh > properties.getMaxPlausibleSpeedKmh()) {
-                    throw new BadRequestException(String.format(
-                            "Coordenadas GPS rechazadas por salto inverosímil (%.2f km en %d s ≈ %.0f km/h)",
-                            jumpKm, elapsedSeconds, impliedSpeedKmh
-                    ));
+                double existingAccKm = existing.getAccuracyM() != null ? existing.getAccuracyM() / 1000.0 : 0.0;
+                double currentAccKm = request.accuracyM() != null ? request.accuracyM() / 1000.0 : 0.0;
+                double effectiveJumpKm = Math.max(0.0, jumpKm - existingAccKm - currentAccKm);
+                double impliedSpeedKmh = (effectiveJumpKm / elapsedSeconds) * 3600.0;
+
+                boolean dramaticAccuracyImprovement = existing.getAccuracyM() != null
+                        && request.accuracyM() != null
+                        && existing.getAccuracyM() > properties.getMaxAcceptableAccuracyM()
+                        && request.accuracyM() <= properties.getPreciseAccuracyThresholdM();
+
+                // Solo rechazamos si el salto efectivo supera 0.25 km (para tolerar jitter GPS en reposo) y excede la velocidad máxima
+                if (!dramaticAccuracyImprovement
+                        && effectiveJumpKm > 0.25
+                        && impliedSpeedKmh > properties.getMaxPlausibleSpeedKmh()) {
+                    boolean accurateCandidate = request.accuracyM() == null
+                            || request.accuracyM() <= properties.getDegradedAccuracyThresholdM();
+                    if (accurateCandidate && isConfirmedJumpRecovery(orderId, currentPoint, now)) {
+                        pendingJumpCandidates.remove(orderId);
+                    } else {
+                        if (accurateCandidate) {
+                            recordJumpCandidate(orderId, currentPoint, now);
+                        }
+                        throw new BadRequestException(String.format(
+                                "Coordenadas GPS rechazadas por salto inverosímil (%.2f km en %d s ≈ %.0f km/h)",
+                                jumpKm, elapsedSeconds, impliedSpeedKmh
+                        ));
+                    }
                 }
             }
         }
+
+        pendingJumpCandidates.remove(orderId);
 
         BigDecimal remainingDistanceKm = order.getEstimatedDistanceKm();
         Integer etaMinutes = order.getEstimatedDeliveryMinutes();
@@ -534,6 +575,7 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
         if (order == null || order.getId() == null || order.getTenant() == null) {
             return;
         }
+        pendingJumpCandidates.remove(order.getId());
         UUID tenantId = order.getTenant().getId();
         DeliveryTracking savedTracking = trackingRepository.findByOrderIdAndTenantId(order.getId(), tenantId)
                 .map(tracking -> {
@@ -678,6 +720,59 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
                 providedSecret.trim().getBytes(StandardCharsets.UTF_8),
                 webhookSecret.trim().getBytes(StandardCharsets.UTF_8)
         );
+    }
+
+    private boolean isCoarseReading(Double accuracyM) {
+        return accuracyM != null && accuracyM > properties.getMaxAcceptableAccuracyM();
+    }
+
+    private boolean isDegradedAccuracyRegression(DeliveryTracking existing, Double newAccuracyM, long elapsedSeconds) {
+        if (existing.getAccuracyM() == null || newAccuracyM == null) {
+            return false;
+        }
+        return existing.getAccuracyM() <= properties.getPreciseAccuracyThresholdM()
+                && elapsedSeconds >= 0
+                && elapsedSeconds <= properties.getDegradedAccuracyWindowSeconds()
+                && newAccuracyM > properties.getDegradedAccuracyThresholdM();
+    }
+
+    private boolean isSyntheticInitialSeed(Order order, DeliveryTracking existing) {
+        if (existing.getAccuracyM() != null || existing.getHeading() != null || existing.getSpeedKmh() != null) {
+            return false;
+        }
+        Point existingLocation = existing.getLocation();
+        if (existingLocation == null || order == null) {
+            return false;
+        }
+        Point initialSeedLocation = order.getTenant() != null && order.getTenant().getLocation() != null
+                ? order.getTenant().getLocation()
+                : order.getDeliveryLocation();
+        return initialSeedLocation != null
+                && GeoUtils.calculateDistanceKm(existingLocation, initialSeedLocation) < SYNTHETIC_SEED_MATCH_KM;
+    }
+
+    private boolean isConfirmedJumpRecovery(UUID orderId, Point currentPoint, OffsetDateTime now) {
+        PendingJumpCandidate previous = pendingJumpCandidates.get(orderId);
+        if (previous == null || previous.location() == null || previous.recordedAt() == null) {
+            return false;
+        }
+        long ageSeconds = Duration.between(previous.recordedAt(), now).getSeconds();
+        if (ageSeconds < 0 || ageSeconds > properties.getJumpRecoveryWindowSeconds()) {
+            return false;
+        }
+        double candidateDistanceM = GeoUtils.calculateDistanceKm(previous.location(), currentPoint) * 1000.0;
+        return candidateDistanceM <= properties.getJumpRecoveryRadiusM();
+    }
+
+    private void recordJumpCandidate(UUID orderId, Point currentPoint, OffsetDateTime now) {
+        if (pendingJumpCandidates.size() >= MAX_PENDING_JUMP_CANDIDATES) {
+            OffsetDateTime cutoff = now.minusSeconds(properties.getJumpRecoveryWindowSeconds());
+            pendingJumpCandidates.entrySet().removeIf(entry ->
+                    entry.getValue() == null
+                            || entry.getValue().recordedAt() == null
+                            || entry.getValue().recordedAt().isBefore(cutoff));
+        }
+        pendingJumpCandidates.put(orderId, new PendingJumpCandidate(currentPoint, now));
     }
 
     private void broadcastIfAvailable(UUID tenantId, UUID orderId, DeliveryTrackingResponse response) {
