@@ -48,6 +48,12 @@ public class OrderItemMapper {
         if (item == null) {
             return null;
         }
+        BigDecimal subtotal = item.getSubtotal();
+        if (subtotal == null) {
+            BigDecimal unitPrice = item.getUnitPrice() != null ? item.getUnitPrice() : BigDecimal.ZERO;
+            int quantity = item.getQuantity() != null ? item.getQuantity() : 0;
+            subtotal = unitPrice.multiply(BigDecimal.valueOf(quantity)).setScale(2, RoundingMode.HALF_UP);
+        }
         return OrderItemResponse.builder()
                 .id(item.getId())
                 .productId(item.getProduct() != null ? item.getProduct().getId() : null)
@@ -57,7 +63,7 @@ public class OrderItemMapper {
                 .taxAmount(item.getTaxAmount())
                 .unitPrice(item.getUnitPrice())
                 .quantity(item.getQuantity())
-                .subtotal(item.getSubtotal())
+                .subtotal(subtotal)
                 .notes(item.getNotes())
                 .createdAt(item.getCreatedAt())
                 .updatedAt(item.getUpdatedAt())

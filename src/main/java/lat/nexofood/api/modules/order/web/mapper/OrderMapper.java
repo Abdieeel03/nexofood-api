@@ -13,6 +13,8 @@ import lat.nexofood.api.modules.store.domain.TenantCustomer;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
@@ -57,6 +59,13 @@ public class OrderMapper {
         Tenant tenant = order.getTenant();
         User deliveryStaff = order.getDeliveryStaff();
 
+        BigDecimal subtotal = order.getSubtotal() != null ? order.getSubtotal() : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal taxTotal = order.getTaxTotal() != null ? order.getTaxTotal() : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal deliveryFee = order.getDeliveryFee() != null ? order.getDeliveryFee() : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal total = order.getTotal() != null
+                ? order.getTotal()
+                : subtotal.add(taxTotal).add(deliveryFee).setScale(2, RoundingMode.HALF_UP);
+
         return OrderResponse.builder()
                 .id(order.getId())
                 .tenantId(tenant != null ? tenant.getId() : null)
@@ -94,10 +103,10 @@ public class OrderMapper {
                 .etaMessage(resolveEtaMessage(order))
                 .dispatchedAt(order.getDispatchedAt())
                 .deliveredAt(order.getDeliveredAt())
-                .subtotal(order.getSubtotal())
-                .taxTotal(order.getTaxTotal())
-                .deliveryFee(order.getDeliveryFee())
-                .total(order.getTotal())
+                .subtotal(subtotal)
+                .taxTotal(taxTotal)
+                .deliveryFee(deliveryFee)
+                .total(total)
                 .notes(order.getNotes())
                 .items(itemResponses)
                 .createdAt(order.getCreatedAt())
