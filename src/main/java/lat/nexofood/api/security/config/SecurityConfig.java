@@ -3,12 +3,14 @@ package lat.nexofood.api.security.config;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletResponse;
 import lat.nexofood.api.common.response.ErrorResponse;
+import lat.nexofood.api.common.security.BoundedConcurrencyPasswordEncoder;
 import lat.nexofood.api.common.security.TenantContextFilter;
 import lat.nexofood.api.security.custom.CustomUserDetailsService;
 import lat.nexofood.api.security.jwt.JwtAuthenticationFilter;
 import lat.nexofood.api.security.ratelimit.AuthRateLimitFilter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -73,9 +75,19 @@ public class SecurityConfig {
         this.tenantContextFilter = tenantContextFilter;
     }
 
+    @Value("${app.security.password-hash.max-concurrency:4}")
+    private int passwordHashMaxConcurrency = Math.max(4, Runtime.getRuntime().availableProcessors());
+
+    @Value("${app.security.password-hash.acquire-timeout-ms:5000}")
+    private long passwordHashAcquireTimeoutMs = 5000L;
+
     @Bean
     public PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder();
+        return new BoundedConcurrencyPasswordEncoder(
+                new BCryptPasswordEncoder(),
+                passwordHashMaxConcurrency,
+                passwordHashAcquireTimeoutMs
+        );
     }
 
     @Bean

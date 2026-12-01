@@ -91,10 +91,14 @@ app:
     audience: ${JWT_AUDIENCE:nexofood-client}
     cleanup-cron: ${JWT_CLEANUP_CRON:0 0 3 * * *}
   security:
+    bff-trust-secret: ${BFF_TRUST_SECRET:}
+    password-hash:
+      max-concurrency: ${PASSWORD_HASH_MAX_CONCURRENCY:4}
+      acquire-timeout-ms: ${PASSWORD_HASH_ACQUIRE_TIMEOUT_MS:5000}
     rate-limit:
       enabled: ${RATE_LIMIT_ENABLED:true}
-      capacity: ${RATE_LIMIT_CAPACITY:10}
-      refresh-capacity: ${RATE_LIMIT_REFRESH_CAPACITY:120}
+      capacity: ${RATE_LIMIT_CAPACITY:20}
+      refresh-capacity: ${RATE_LIMIT_REFRESH_CAPACITY:240}
       refill-seconds: ${RATE_LIMIT_REFILL_SECONDS:60}
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:5173}

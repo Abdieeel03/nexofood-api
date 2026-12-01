@@ -1,13 +1,27 @@
 package lat.nexofood.api.security.ratelimit;
 
 import jakarta.servlet.FilterChain;
+import lat.nexofood.api.common.exception.TooManyRequestsException;
+import lat.nexofood.api.common.security.BoundedConcurrencyPasswordEncoder;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.crypto.password.PasswordEncoder;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 class AuthRateLimitFilterTest {
@@ -127,5 +141,100 @@ class AuthRateLimitFilterTest {
         MockHttpServletResponse refreshBlockedRes = new MockHttpServletResponse();
         filter.doFilter(refreshBlockedReq, refreshBlockedRes, filterChain);
         assertThat(refreshBlockedRes.getStatus()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS.value());
+    }
+
+    @Test
+    @DisplayName("Debe aislar usuarios distintos tras el BFF de Vercel cuando X-Bff-Signature es válida y rechazar firmas falsas")
+    void shouldUseSignedBffClientIpAndRejectForgedSignatures() throws Exception {
+        String secret = "super-secret-bff-hmac-key";
+        AuthRateLimitService rateLimitService = new AuthRateLimitService(1, 60);
+        AuthRateLimitFilter filter = new AuthRateLimitFilter(rateLimitService, true, secret);
+        FilterChain filterChain = mock(FilterChain.class);
+
+        String ts = String.valueOf(Instant.now().getEpochSecond());
+
+        // Usuario 1 llega desde la IP compartida de Vercel (44.210.82.143) pero con firma HMAC válida para 38.25.53.79
+        MockHttpServletRequest reqUser1 = new MockHttpServletRequest("POST", "/api/v1/auth/login");
+        reqUser1.addHeader("CF-Connecting-IP", "44.210.82.143");
+        reqUser1.addHeader(AuthRateLimitFilter.HEADER_BFF_CLIENT_IP, "38.25.53.79");
+        reqUser1.addHeader(AuthRateLimitFilter.HEADER_BFF_TIMESTAMP, ts);
+        reqUser1.addHeader(AuthRateLimitFilter.HEADER_BFF_SIGNATURE, sign(secret, ts, "38.25.53.79"));
+        MockHttpServletResponse resUser1 = new MockHttpServletResponse();
+        filter.doFilter(reqUser1, resUser1, filterChain);
+        assertThat(resUser1.getStatus()).isEqualTo(HttpStatus.OK.value());
+
+        // Usuario 2 llega desde la MISMA IP de Vercel (44.210.82.143) con su propia IP real firmada (190.235.10.22)
+        MockHttpServletRequest reqUser2 = new MockHttpServletRequest("POST", "/api/v1/auth/login");
+        reqUser2.addHeader("CF-Connecting-IP", "44.210.82.143");
+        reqUser2.addHeader(AuthRateLimitFilter.HEADER_BFF_CLIENT_IP, "190.235.10.22");
+        reqUser2.addHeader(AuthRateLimitFilter.HEADER_BFF_TIMESTAMP, ts);
+        reqUser2.addHeader(AuthRateLimitFilter.HEADER_BFF_SIGNATURE, sign(secret, ts, "190.235.10.22"));
+        MockHttpServletResponse resUser2 = new MockHttpServletResponse();
+        filter.doFilter(reqUser2, resUser2, filterChain);
+        assertThat(resUser2.getStatus()).isEqualTo(HttpStatus.OK.value());
+
+        // Atacante intenta falsificar X-Bff-Client-Ip directo contra Cloudflare sin conocer el secreto
+        for (int i = 0; i < 2; i++) {
+            MockHttpServletRequest spoofReq = new MockHttpServletRequest("POST", "/api/v1/auth/login");
+            spoofReq.addHeader("CF-Connecting-IP", "203.0.113.55");
+            spoofReq.addHeader(AuthRateLimitFilter.HEADER_BFF_CLIENT_IP, "198.51.100." + i);
+            spoofReq.addHeader(AuthRateLimitFilter.HEADER_BFF_TIMESTAMP, ts);
+            spoofReq.addHeader(AuthRateLimitFilter.HEADER_BFF_SIGNATURE, "deadbeef");
+            MockHttpServletResponse spoofRes = new MockHttpServletResponse();
+            filter.doFilter(spoofReq, spoofRes, filterChain);
+            if (i == 0) {
+                assertThat(spoofRes.getStatus()).isEqualTo(HttpStatus.OK.value());
+            } else {
+                // La segunda petición cae en el bucket de CF-Connecting-IP (203.0.113.55) y es bloqueada
+                assertThat(spoofRes.getStatus()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS.value());
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("BoundedConcurrencyPasswordEncoder debe limitar hashes simultáneos y lanzar TooManyRequestsException al saturarse")
+    void boundedConcurrencyPasswordEncoderShouldRejectExcessFlood() throws Exception {
+        CountDownLatch insideEncode = new CountDownLatch(1);
+        CountDownLatch releaseEncode = new CountDownLatch(1);
+
+        PasswordEncoder slowDelegate = new PasswordEncoder() {
+            @Override
+            public String encode(CharSequence rawPassword) {
+                insideEncode.countDown();
+                try {
+                    releaseEncode.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return "hashed";
+            }
+
+            @Override
+            public boolean matches(CharSequence rawPassword, String encodedPassword) {
+                return true;
+            }
+        };
+
+        BoundedConcurrencyPasswordEncoder encoder = new BoundedConcurrencyPasswordEncoder(slowDelegate, 1, 100L);
+        var executor = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            Future<String> first = executor.submit(() -> encoder.encode("pass1"));
+            assertThat(insideEncode.await(2, TimeUnit.SECONDS)).isTrue();
+
+            assertThatThrownBy(() -> encoder.encode("pass2"))
+                    .isInstanceOf(TooManyRequestsException.class);
+
+            releaseEncode.countDown();
+            assertThat(first.get(2, TimeUnit.SECONDS)).isEqualTo("hashed");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static String sign(String secret, String ts, String ip) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] raw = mac.doFinal((ts + ":" + ip).getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(raw);
     }
 }

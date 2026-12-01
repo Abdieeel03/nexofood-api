@@ -34,6 +34,8 @@ public class LoginService implements LoginUseCase {
 
     public static final int MAX_FAILED_ATTEMPTS = 5;
     public static final long LOCK_DURATION_MINUTES = 15L;
+    private static final String DUMMY_PASSWORD_HASH =
+            "$2a$10$7EqJtq98hPqEX7fNZaFWoOHi6M1R8vA/p7vM5D/t/5H6X2k1R.O6a";
 
     private final UserRepository userRepository;
     private final RefreshTokenRepository refreshTokenRepository;
@@ -79,8 +81,11 @@ public class LoginService implements LoginUseCase {
         String normalizedEmail = PasswordPolicyValidator.normalizeEmail(request.email());
         log.info("Intento de inicio de sesión para el email: {}", normalizedEmail);
 
-        User user = userRepository.findByEmail(normalizedEmail)
-                .orElseThrow(() -> new UnauthorizedException(ErrorMessages.INVALID_CREDENTIALS));
+        User user = userRepository.findByEmail(normalizedEmail).orElse(null);
+        if (user == null) {
+            passwordEncoder.matches(request.password(), DUMMY_PASSWORD_HASH);
+            throw new UnauthorizedException(ErrorMessages.INVALID_CREDENTIALS);
+        }
 
         if (user.getDeletedAt() != null) {
             log.warn("Intento de login con cuenta eliminada (soft delete): {}", normalizedEmail);
