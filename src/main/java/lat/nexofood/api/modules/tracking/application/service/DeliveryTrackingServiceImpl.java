@@ -480,15 +480,20 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
     @Override
     @Transactional
     public void onOrderDispatched(Order order) {
-        if (order == null || order.getDeliveryType() != DeliveryType.DELIVERY || order.getDeliveryStaff() == null) {
+        if (order == null || order.getTenant() == null) {
+            return;
+        }
+        if (order.getDeliveryType() != DeliveryType.DELIVERY || order.getDeliveryStaff() == null) {
+            broadcastOrderState(order);
             return;
         }
         Tenant tenant = order.getTenant();
-        Point initialLocation = tenant != null && tenant.getLocation() != null
+        Point initialLocation = tenant.getLocation() != null
                 ? tenant.getLocation()
                 : order.getDeliveryLocation();
 
         if (initialLocation == null) {
+            broadcastOrderState(order);
             return;
         }
 
@@ -529,21 +534,42 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
         if (order == null || order.getId() == null || order.getTenant() == null) {
             return;
         }
-        trackingRepository.findByOrderIdAndTenantId(order.getId(), order.getTenant().getId())
-                .ifPresent(tracking -> {
+        UUID tenantId = order.getTenant().getId();
+        DeliveryTracking savedTracking = trackingRepository.findByOrderIdAndTenantId(order.getId(), tenantId)
+                .map(tracking -> {
                     tracking.setIsActive(false);
                     tracking.setRemainingDistanceKm(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP));
                     tracking.setEtaMinutes(0);
                     tracking.setUpdatedAt(OffsetDateTime.now());
-                    DeliveryTracking savedTracking = trackingRepository.save(tracking);
-                    DeliveryTrackingResponse response = trackingMapper.toResponse(
-                            order, savedTracking, Collections.emptyList(), false, false
-                    );
-                    broadcastIfAvailable(order.getTenant().getId(), order.getId(), response);
-                    if (realtimeEventPublisher != null) {
-                        realtimeEventPublisher.publish(order.getTenant().getId(), RealtimeTopic.TRACKING, "TRACKING_CLOSED", order.getId(), null);
-                    }
-                });
+                    return trackingRepository.save(tracking);
+                })
+                .orElse(null);
+
+        DeliveryTrackingResponse response = trackingMapper.toResponse(
+                order, savedTracking, Collections.emptyList(), false, false
+        );
+        broadcastIfAvailable(tenantId, order.getId(), response);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.TRACKING, "TRACKING_CLOSED", order.getId(), null);
+        }
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public void broadcastOrderState(Order order) {
+        if (order == null || order.getId() == null || order.getTenant() == null || order.getTenant().getId() == null) {
+            return;
+        }
+        if (trackingSseService == null) {
+            return;
+        }
+        UUID tenantId = order.getTenant().getId();
+        DeliveryTracking tracking = trackingRepository.findByOrderIdAndTenantId(order.getId(), tenantId).orElse(null);
+        boolean includeLiveCoords = order.getStatus() == OrderStatus.EN_CAMINO;
+        DeliveryTrackingResponse response = trackingMapper.toResponse(
+                order, tracking, Collections.emptyList(), includeLiveCoords, false
+        );
+        broadcastIfAvailable(tenantId, order.getId(), response);
     }
 
     @Override

@@ -17,6 +17,7 @@ import lat.nexofood.api.modules.order.web.mapper.OrderMapper;
 import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
 import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.domain.TenantStaffRole;
+import lat.nexofood.api.modules.tracking.application.service.DeliveryTrackingService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -47,6 +48,9 @@ public class DriverOrderServiceImpl implements DriverOrderService {
 
     @Autowired(required = false)
     private TenantRealtimeEventPublisher realtimeEventPublisher;
+
+    @Autowired(required = false)
+    private DeliveryTrackingService deliveryTrackingService;
 
     @Autowired
     public DriverOrderServiceImpl(
@@ -179,6 +183,9 @@ public class DriverOrderServiceImpl implements DriverOrderService {
                 Order saved = orderRepository.save(order);
                 if (notificationService != null) {
                     notificationService.notifyOrderStatusChanged(saved);
+                }
+                if (deliveryTrackingService != null) {
+                    deliveryTrackingService.broadcastOrderState(saved);
                 }
                 if (realtimeEventPublisher != null) {
                     realtimeEventPublisher.publish(tenantId, RealtimeTopic.ORDERS, "DELIVERY_STATUS_CHANGED", saved.getId(), Map.of("deliveryType", DeliveryType.DELIVERY.name()));
