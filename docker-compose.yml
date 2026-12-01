@@ -31,21 +31,26 @@ services:
         hard: 65535
 
   # Base de datos local (opcional, solo si no se usa Supabase)
-  # Para iniciarla junto a la API: docker compose --profile local-db up -d
+  # Para iniciarla junto a la API: docker compose --profile local-db up -d (o COMPOSE_PROFILES=local-db en .env)
   postgres:
-    image: postgis/postgis:16-3.4
+    image: postgis/postgis:17-3.5
     container_name: nexofood-postgres
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: nexofood_db
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD: ${LOCAL_POSTGRES_PASSWORD:-postgres}
     volumes:
       - nexofood_postgres_data:/var/lib/postgresql/data
       - ./script.sql:/docker-entrypoint-initdb.d/01-script.sql:ro
       - ./seed_un_usuario_pagos.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d nexofood_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     profiles:
       - local-db
 
