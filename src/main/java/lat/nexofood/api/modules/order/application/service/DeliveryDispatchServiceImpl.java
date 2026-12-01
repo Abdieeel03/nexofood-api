@@ -121,6 +121,9 @@ public class DeliveryDispatchServiceImpl implements DeliveryDispatchService {
         if (order.getDeliveryStaff() != null) {
             Order saved = orderRepository.save(order);
             notifyDriverAssigned(saved, saved.getDeliveryStaff());
+            if (deliveryTrackingService != null) {
+                deliveryTrackingService.broadcastOrderState(saved);
+            }
             publishDispatchEvent(tenantIdOf(saved), "DISPATCH_UPDATED", saved.getId());
             return;
         }
@@ -156,6 +159,9 @@ public class DeliveryDispatchServiceImpl implements DeliveryDispatchService {
             Order saved = orderRepository.save(order);
             cancelPendingOffersForOrder(saved.getId());
             notifyDriverAssigned(saved, chosen.getUser());
+            if (deliveryTrackingService != null) {
+                deliveryTrackingService.broadcastOrderState(saved);
+            }
             publishDispatchEvent(tenantId, "DRIVER_ASSIGNED", saved.getId());
             publishOrderDeliveryEvent(tenantId, "DRIVER_ASSIGNED", saved.getId());
             return;
@@ -325,6 +331,9 @@ public class DeliveryDispatchServiceImpl implements DeliveryDispatchService {
 
             cancelPendingOffersForOrder(savedOrder.getId());
             notifyDriverAssigned(savedOrder, offer.getDriver());
+            if (deliveryTrackingService != null) {
+                deliveryTrackingService.broadcastOrderState(savedOrder);
+            }
             publishDispatchEvent(tenantId, "OFFER_ACCEPTED", savedOrder.getId());
             publishOrderDeliveryEvent(tenantId, "DRIVER_ASSIGNED", savedOrder.getId());
             return toOfferResponse(savedOffer);
@@ -466,6 +475,9 @@ public class DeliveryDispatchServiceImpl implements DeliveryDispatchService {
                 order.setDeliveryStatus(DeliveryStatus.PENDIENTE_ASIGNACION);
             }
             Order saved = orderRepository.save(order);
+            if (saved.getStatus() != OrderStatus.EN_CAMINO && deliveryTrackingService != null) {
+                deliveryTrackingService.broadcastOrderState(saved);
+            }
             publishDispatchEvent(tenantId, "DRIVER_UNASSIGNED", saved.getId());
             publishOrderDeliveryEvent(tenantId, "DRIVER_UNASSIGNED", saved.getId());
             return orderMapper.toResponse(saved);
@@ -492,6 +504,8 @@ public class DeliveryDispatchServiceImpl implements DeliveryDispatchService {
         Order saved = orderRepository.save(order);
         if (saved.getStatus() == OrderStatus.EN_CAMINO && deliveryTrackingService != null) {
             deliveryTrackingService.onOrderDispatched(saved);
+        } else if (deliveryTrackingService != null) {
+            deliveryTrackingService.broadcastOrderState(saved);
         }
         notifyDriverAssigned(saved, staffMember.getUser());
         publishDispatchEvent(tenantId, "DRIVER_REASSIGNED", saved.getId());

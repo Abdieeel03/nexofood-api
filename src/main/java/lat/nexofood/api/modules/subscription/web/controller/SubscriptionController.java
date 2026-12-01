@@ -35,7 +35,7 @@ public class SubscriptionController {
     private final SubscriptionBillingService subscriptionBillingService;
 
     @PostMapping
-    @Operation(summary = "Iniciar suscripción en período de prueba (TRIAL) registrando tarjeta sin cobro inmediato")
+    @Operation(summary = "Iniciar suscripción en período de prueba (TRIAL) sin método de pago")
     public ResponseEntity<ApiResponse<SubscriptionResponse>> startTrial(
             @Valid @RequestBody SubscriptionCreateRequest request) {
         SubscriptionResponse response = subscriptionService.startTrial(request);

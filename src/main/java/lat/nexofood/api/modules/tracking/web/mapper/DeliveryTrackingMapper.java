@@ -4,6 +4,7 @@ import lat.nexofood.api.common.util.GeoUtils;
 import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.order.domain.Order;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
+import lat.nexofood.api.modules.order.web.mapper.OrderMapper;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.tracking.application.config.TrackingProperties;
 import lat.nexofood.api.modules.tracking.domain.DeliveryLocationHistory;
@@ -100,6 +101,7 @@ public class DeliveryTrackingMapper {
                 .orderId(order.getId())
                 .orderNumber(order.getOrderNumber())
                 .orderStatus(order.getStatus())
+                .deliveryStatus(OrderMapper.resolveDeliveryStatus(order))
                 .tenantId(tenant != null ? tenant.getId() : null)
                 .tenantName(tenant != null ? tenant.getName() : null)
                 .storeLatitude(tenant != null ? GeoUtils.getLatitude(tenant.getLocation()) : null)

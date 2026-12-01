@@ -101,7 +101,7 @@ class SubscriptionTrialExpirationTest {
     }
 
     @Test
-    @DisplayName("startTrial: fija endDate según trialDays del plan (no billingCycleDays) y requiere tarjeta autorizada")
+    @DisplayName("startTrial: fija endDate según trialDays del plan (no billingCycleDays) sin requerir método de pago")
     void startTrialSetsExactTrialDurationDays() {
         UUID userId = UUID.randomUUID();
         UUID planId = UUID.randomUUID();
@@ -124,9 +124,6 @@ class SubscriptionTrialExpirationTest {
         when(subscriptionRepository.findFirstByUserIdAndStatusInOrderByCreatedAtDesc(eq(userId), any()))
                 .thenReturn(Optional.empty());
         when(planRepository.findById(planId)).thenReturn(Optional.of(plan));
-        when(mercadoPagoClient.createPreapproval(any())).thenReturn(
-                MpPreapprovalResponse.builder().id("preapp-trial-1").status("authorized").build()
-        );
         when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> {
             Subscription saved = inv.getArgument(0);
             if (saved.getId() == null) {
@@ -138,7 +135,6 @@ class SubscriptionTrialExpirationTest {
         SubscriptionResponse response = subscriptionService.startTrial(
                 SubscriptionCreateRequest.builder()
                         .planId(planId)
-                        .cardTokenId("tok_trial_123")
                         .build()
         );
 
@@ -147,6 +143,7 @@ class SubscriptionTrialExpirationTest {
         assertNotNull(response.endDate());
         assertEquals(trialDays, Duration.between(response.startDate(), response.endDate()).toDays());
         assertEquals(response.startDate().plusDays(trialDays), response.endDate());
+        verifyNoInteractions(mercadoPagoClient);
     }
 
     @Test
@@ -173,7 +170,6 @@ class SubscriptionTrialExpirationTest {
         assertThrows(BadRequestException.class, () -> subscriptionService.startTrial(
                 SubscriptionCreateRequest.builder()
                         .planId(planId)
-                        .cardTokenId("tok_trial_123")
                         .build()
         ));
     }
@@ -413,9 +409,6 @@ class SubscriptionTrialExpirationTest {
         when(subscriptionRepository.findFirstByUserIdAndStatusInOrderByCreatedAtDesc(eq(userId), any()))
                 .thenReturn(Optional.empty());
         when(planRepository.findById(planId)).thenReturn(Optional.of(plan));
-        when(mercadoPagoClient.createPreapproval(any())).thenReturn(
-                MpPreapprovalResponse.builder().id("preapp-life-1").status("authorized").build()
-        );
         when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> {
             Subscription s = inv.getArgument(0);
             if (s.getId() == null) {
@@ -425,11 +418,10 @@ class SubscriptionTrialExpirationTest {
             return s;
         });
 
-        // 1. Inicia el trial
+        // 1. Inicia el trial sin método de pago
         SubscriptionResponse started = subscriptionService.startTrial(
                 SubscriptionCreateRequest.builder()
                         .planId(planId)
-                        .cardTokenId("tok_life_123")
                         .build()
         );
         Subscription trial = createdSubscription[0];

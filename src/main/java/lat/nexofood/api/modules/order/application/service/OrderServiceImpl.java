@@ -1458,6 +1458,8 @@ public class OrderServiceImpl implements OrderService {
         } else if ((newStatus == OrderStatus.ENTREGADO || newStatus == OrderStatus.CANCELADO)
                 && deliveryTrackingService != null) {
             deliveryTrackingService.onOrderClosed(savedOrder);
+        } else if (deliveryTrackingService != null) {
+            deliveryTrackingService.broadcastOrderState(savedOrder);
         }
 
         if (newStatus == OrderStatus.CANCELADO) {
@@ -1574,6 +1576,9 @@ public class OrderServiceImpl implements OrderService {
         order.setEstimatedDeliveryMinutes(null);
         order.setEstimatedArrivalAt(null);
         Order savedOrder = orderRepository.save(order);
+        if (deliveryTrackingService != null) {
+            deliveryTrackingService.onOrderClosed(savedOrder != null ? savedOrder : order);
+        }
         publishOrderEvent(savedOrder != null ? savedOrder : order, "ORDER_CANCELED");
         if (order.getTenant() != null) {
             publishStockEvent(order.getTenant().getId());
@@ -1616,6 +1621,8 @@ public class OrderServiceImpl implements OrderService {
         }
         if (saved.getStatus() == OrderStatus.EN_CAMINO && deliveryTrackingService != null) {
             deliveryTrackingService.onOrderDispatched(saved);
+        } else if (deliveryTrackingService != null) {
+            deliveryTrackingService.broadcastOrderState(saved);
         }
         publishOrderEvent(saved, "DRIVER_ASSIGNED");
         if (realtimeEventPublisher != null) {

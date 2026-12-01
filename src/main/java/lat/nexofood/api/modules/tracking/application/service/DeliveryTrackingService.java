@@ -72,6 +72,12 @@ public interface DeliveryTrackingService {
     void onOrderClosed(Order order);
 
     /**
+     * Difunde por SSE el estado actualizado del pedido o del repartidor (orderStatus / deliveryStatus).
+     */
+    default void broadcastOrderState(Order order) {
+    }
+
+    /**
      * Procesa un ping de ubicación recibido vía webhook externo (autenticado por X-Tracking-Secret o Bearer JWT)
      * y lo difunde por SSE inmediatamente.
      */

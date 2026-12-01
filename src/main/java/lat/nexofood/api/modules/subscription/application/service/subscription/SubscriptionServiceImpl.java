@@ -92,9 +92,6 @@ public class SubscriptionServiceImpl implements SubscriptionService {
         if (request == null || request.planId() == null) {
             throw new BadRequestException("El ID del plan es obligatorio");
         }
-        if (request.cardTokenId() == null || request.cardTokenId().isBlank()) {
-            throw new BadRequestException("Debes registrar una tarjeta para activar el período de prueba");
-        }
 
         User user = currentUserProvider.getCurrentUser();
 
@@ -118,16 +115,46 @@ public class SubscriptionServiceImpl implements SubscriptionService {
             throw new BadRequestException("El plan seleccionado no cuenta con período de prueba gratuito");
         }
 
-        if (subscriptionBillingService == null) {
-            throw new BadRequestException("El servicio de facturación no está disponible para iniciar el período de prueba");
+        OffsetDateTime now = OffsetDateTime.now();
+        int trialDays = plan.getTrialDays() != null ? plan.getTrialDays() : 0;
+        OffsetDateTime trialEndDate = now.plusDays(trialDays);
+
+        Subscription subscription = subscriptionRepository
+                .findFirstByUserIdAndStatusInOrderByCreatedAtDesc(user.getId(), List.of(SubscriptionStatus.PENDING))
+                .orElseGet(() -> subscriptionMapper.toEntity(
+                        plan,
+                        user,
+                        SubscriptionStatus.TRIAL,
+                        now,
+                        trialEndDate
+                ));
+
+        if (subscription.getId() != null
+                && subscription.getMpPreapprovalId() != null
+                && !subscription.getMpPreapprovalId().isBlank()
+                && subscriptionBillingService != null) {
+            try {
+                subscriptionBillingService.cancelPreapproval(subscription);
+            } catch (Exception ex) {
+                log.debug("No se pudo cancelar preapproval previo {} al iniciar trial sin pago: {}",
+                        subscription.getMpPreapprovalId(), ex.getMessage());
+            }
+            subscription.setMpPreapprovalId(null);
+            subscription.setMpPreapprovalStatus(null);
         }
 
-        return subscriptionBillingService.startTrialWithCard(
-                user,
-                plan,
-                request.cardTokenId().trim(),
-                request.payerEmail()
-        );
+        subscription.setPlan(plan);
+        subscription.setUser(user);
+        subscription.setStatus(SubscriptionStatus.TRIAL);
+        subscription.setTrialUsed(true);
+        subscription.setStartDate(now);
+        subscription.setEndDate(trialEndDate);
+        subscription.setCancelAtPeriodEnd(false);
+
+        Subscription saved = subscriptionRepository.save(subscription);
+        log.info("Suscripción TRIAL iniciada sin método de pago {} (fin del trial={}) para usuario {}",
+                saved.getId(), saved.getEndDate(), user.getId());
+        return subscriptionMapper.toResponse(saved);
     }
 
     @Override

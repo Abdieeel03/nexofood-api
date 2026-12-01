@@ -22,6 +22,8 @@ public record ProductResponse(
         BigDecimal price,
         BigDecimal basePrice,
         BigDecimal cost,
+        BigDecimal margin,
+        BigDecimal marginPercentage,
         List<ProductPriceResponse> prices,
         String imageUrl,
         Integer stock,
