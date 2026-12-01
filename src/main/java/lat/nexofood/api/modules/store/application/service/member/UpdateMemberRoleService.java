@@ -6,6 +6,8 @@ import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.common.exception.ForbiddenException;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.security.TenantAccessService;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.application.usecase.member.UpdateMemberRoleUseCase;
 import lat.nexofood.api.modules.store.domain.TenantMember;
 import lat.nexofood.api.modules.store.domain.TenantStaffRole;
@@ -27,6 +29,9 @@ public class UpdateMemberRoleService implements UpdateMemberRoleUseCase {
     private final TenantMemberMapper tenantMemberMapper;
     private final TenantAccessService tenantAccessService;
     private final SecurityAuditLogger securityAuditLogger;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     public UpdateMemberRoleService(
             TenantMemberRepository tenantMemberRepository,
@@ -83,6 +88,9 @@ public class UpdateMemberRoleService implements UpdateMemberRoleUseCase {
                 "Cambio de rol de " + previousRole + " a " + newRole
         );
         log.info("Rol del miembro {} actualizado a: {}", memberId, newRole);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.MEMBERS, "MEMBER_ROLE_UPDATED", memberId, null);
+        }
         return tenantMemberMapper.toResponse(updated);
     }
 }

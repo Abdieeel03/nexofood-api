@@ -2,6 +2,7 @@ package lat.nexofood.api.modules.order.web.mapper;
 
 import lat.nexofood.api.common.util.GeoUtils;
 import lat.nexofood.api.modules.identity.domain.User;
+import lat.nexofood.api.modules.order.domain.DeliveryStatus;
 import lat.nexofood.api.modules.order.domain.DeliveryType;
 import lat.nexofood.api.modules.order.domain.Order;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
@@ -69,9 +70,21 @@ public class OrderMapper {
                 .deliveryStaffId(deliveryStaff != null ? deliveryStaff.getId() : null)
                 .deliveryStaffName(deliveryStaff != null ? deliveryStaff.getFullName() : null)
                 .orderNumber(order.getOrderNumber())
+                .billingType(order.getBillingType())
+                .dni(order.getDni())
+                .customerBillingName(order.getCustomerBillingName())
                 .ruc(order.getRuc())
+                .businessName(order.getBusinessName())
+                .fiscalAddress(order.getFiscalAddress())
+                .receiptNumber(order.getReceiptNumber())
+                .receiptIssuedAt(order.getReceiptIssuedAt())
+                .issuerRuc(order.getIssuerRuc())
+                .issuerBusinessName(order.getIssuerBusinessName())
+                .issuerFiscalAddress(order.getIssuerFiscalAddress())
                 .deliveryType(order.getDeliveryType())
+                .tableNumber(order.getTableNumber())
                 .status(order.getStatus())
+                .deliveryStatus(resolveDeliveryStatus(order))
                 .deliveryAddress(order.getDeliveryAddress())
                 .deliveryLatitude(GeoUtils.getLatitude(order.getDeliveryLocation()))
                 .deliveryLongitude(GeoUtils.getLongitude(order.getDeliveryLocation()))
@@ -96,15 +109,73 @@ public class OrderMapper {
         if (order == null || order.getDeliveryType() != DeliveryType.DELIVERY) {
             return null;
         }
+        return resolveTrackingEtaMessage(order, order.getDeliveryStaff(), order.getEstimatedDeliveryMinutes());
+    }
+
+    public static String resolveTrackingEtaMessage(Order order, User driver, Integer etaMinutes) {
+        if (order == null) {
+            return null;
+        }
         if (order.getStatus() == OrderStatus.ENTREGADO) {
             return "Tu pedido ha sido entregado";
         }
         if (order.getStatus() == OrderStatus.CANCELADO) {
             return "Tu pedido fue cancelado";
         }
-        if (order.getEstimatedDeliveryMinutes() != null && order.getEstimatedDeliveryMinutes() > 0) {
-            return "Tu pedido estará en tu casa en ~" + order.getEstimatedDeliveryMinutes() + " min";
+        if (order.getStatus() == null) {
+            return null;
         }
-        return null;
+        return switch (order.getStatus()) {
+            case PENDIENTE -> "Tu pedido está pendiente de confirmación";
+            case EN_PREPARACION -> "Tu pedido se está preparando en cocina";
+            case LISTO_PARA_ENTREGA -> resolveReadyForDeliveryMessage(order, driver, etaMinutes);
+            case EN_CAMINO -> resolveInTransitMessage(etaMinutes);
+            default -> null;
+        };
+    }
+
+    private static String resolveReadyForDeliveryMessage(Order order, User driver, Integer etaMinutes) {
+        DeliveryStatus deliveryStatus = resolveDeliveryStatus(order);
+        if (deliveryStatus == null) {
+            return "Tu pedido está listo y esperando al repartidor";
+        }
+        return switch (deliveryStatus) {
+            case NO_REPARTO -> "Tu pedido está listo para recoger";
+            case REPARTIDOR_LLEGO -> "El repartidor llegó al local y está recogiendo tu pedido";
+            case EN_CAMINO -> resolveInTransitMessage(etaMinutes);
+            case ESPERANDO_REPARTIDOR, PENDIENTE_ASIGNACION -> driver != null
+                    ? "Tu pedido está listo, el repartidor va camino al local"
+                    : "Tu pedido está listo y esperando al repartidor";
+            case ENTREGADO -> "Tu pedido ha sido entregado";
+        };
+    }
+
+    private static String resolveInTransitMessage(Integer etaMinutes) {
+        if (etaMinutes != null && etaMinutes > 0) {
+            return "Tu pedido estará en tu casa en ~" + etaMinutes + " min";
+        }
+        return "El repartidor está en camino a tu domicilio";
+    }
+
+    public static DeliveryStatus resolveDeliveryStatus(Order order) {
+        if (order == null) {
+            return null;
+        }
+        if (order.getDeliveryType() != null && order.getDeliveryType() != DeliveryType.DELIVERY) {
+            return DeliveryStatus.NO_REPARTO;
+        }
+        if (order.getDeliveryStatus() != null) {
+            return order.getDeliveryStatus();
+        }
+        if (order.getStatus() == OrderStatus.ENTREGADO) {
+            return DeliveryStatus.ENTREGADO;
+        }
+        if (order.getStatus() == OrderStatus.EN_CAMINO) {
+            return DeliveryStatus.EN_CAMINO;
+        }
+        if (order.getStatus() == OrderStatus.LISTO_PARA_ENTREGA) {
+            return DeliveryStatus.ESPERANDO_REPARTIDOR;
+        }
+        return DeliveryStatus.PENDIENTE_ASIGNACION;
     }
 }

@@ -35,14 +35,14 @@ public class SubscriptionController {
     private final SubscriptionBillingService subscriptionBillingService;
 
     @PostMapping
-    @Operation(summary = "Iniciar suscripción en período de prueba (TRIAL)")
+    @Operation(summary = "Iniciar suscripción en período de prueba (TRIAL) sin método de pago")
     public ResponseEntity<ApiResponse<SubscriptionResponse>> startTrial(
             @Valid @RequestBody SubscriptionCreateRequest request) {
-        SubscriptionResponse response = subscriptionService.startTrial(request.planId());
+        SubscriptionResponse response = subscriptionService.startTrial(request);
         return ResponseEntity.status(HttpStatus.CREATED).body(
                 ApiResponse.<SubscriptionResponse>builder()
                         .success(true)
-                        .message("Suscripción iniciada exitosamente")
+                        .message("Suscripción de prueba iniciada exitosamente")
                         .data(response)
                         .build()
         );
@@ -118,7 +118,7 @@ public class SubscriptionController {
     }
 
     @PatchMapping("/me/cancel")
-    @Operation(summary = "Cancelar la suscripción vigente (en suscripciones pagadas mantiene el acceso abierto hasta el fin del período)")
+    @Operation(summary = "Cancelar la suscripción vigente (mantiene el acceso abierto hasta el fin del período en TRIAL y ACTIVE)")
     public ResponseEntity<ApiResponse<SubscriptionResponse>> cancelMySubscription() {
         SubscriptionResponse response = subscriptionService.cancel();
         return ResponseEntity.ok(

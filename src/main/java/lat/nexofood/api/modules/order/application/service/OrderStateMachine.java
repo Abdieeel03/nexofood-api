@@ -113,6 +113,18 @@ public class OrderStateMachine {
                     );
                 }
             }
+            case MESERO -> {
+                if (order.getDeliveryType() == DeliveryType.DELIVERY) {
+                    throw new ForbiddenException(
+                            "El rol MESERO no puede gestionar pedidos de tipo DELIVERY"
+                    );
+                }
+                if (currentStatus != OrderStatus.LISTO_PARA_ENTREGA || targetStatus != OrderStatus.ENTREGADO) {
+                    throw new ForbiddenException(
+                            "El rol MESERO solo puede cambiar el estado de LISTO_PARA_ENTREGA a ENTREGADO"
+                    );
+                }
+            }
             default -> throw new ForbiddenException("Rol no autorizado para cambiar el estado del pedido");
         }
     }

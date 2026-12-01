@@ -1,5 +1,6 @@
 package lat.nexofood.api.modules.order.web.dto.response;
 
+import lat.nexofood.api.modules.order.domain.DeliveryStatus;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
 import lombok.Builder;
 
@@ -13,6 +14,7 @@ public record DriverOrderResponse(
         UUID id,
         String orderNumber,
         OrderStatus status,
+        DeliveryStatus deliveryStatus,
         String customerFullName,
         String customerPhone,
         String deliveryAddress,
@@ -27,6 +29,7 @@ public record DriverOrderResponse(
         Integer estimatedDeliveryMinutes,
         OffsetDateTime estimatedArrivalAt,
         String etaMessage,
+        OffsetDateTime arrivedAtStoreAt,
         OffsetDateTime dispatchedAt,
         OffsetDateTime deliveredAt,
         String notes,

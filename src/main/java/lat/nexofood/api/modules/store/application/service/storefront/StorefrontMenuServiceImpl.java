@@ -26,6 +26,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
@@ -118,7 +119,7 @@ public class StorefrontMenuServiceImpl implements StorefrontMenuService {
                 .map(p -> toStorefrontProduct(p, now))
                 .toList();
 
-        boolean effectiveIsOpen = Boolean.TRUE.equals(tenant.getIsActive()) && !Boolean.FALSE.equals(tenant.getIsOpen());
+        boolean effectiveIsOpen = tenant.isEffectivelyActive() && !Boolean.FALSE.equals(tenant.getIsOpen());
 
         return StorefrontMenuResponse.builder()
                 .tenantId(tenant.getId())
@@ -127,9 +128,18 @@ public class StorefrontMenuServiceImpl implements StorefrontMenuService {
                 .logoUrl(tenant.getLogoUrl())
                 .bannerUrl(tenant.getBannerUrl())
                 .onlinePaymentsEnabled(tenant.isMercadoPagoConnected())
+                .billingEnabled(tenant.isBillingEnabled())
+                .allowsReceipt(tenant.isBillingEnabled())
+                .allowsInvoice(tenant.allowsInvoice())
                 .openingTime(tenant.getOpeningTime())
                 .closingTime(tenant.getClosingTime())
                 .isOpen(effectiveIsOpen)
+                .deliveryEnabled(!Boolean.FALSE.equals(tenant.getDeliveryEnabled()))
+                .takeawayEnabled(!Boolean.FALSE.equals(tenant.getTakeawayEnabled()))
+                .dineInEnabled(!Boolean.FALSE.equals(tenant.getDineInEnabled()))
+                .defaultDeliveryFee(tenant.getDefaultDeliveryFee())
+                .freeDeliveryMinSubtotal(tenant.getFreeDeliveryMinSubtotal())
+                .maxDeliveryFee(tenant.getMaxDeliveryFee())
                 .categories(categoryResponses)
                 .uncategorizedProducts(uncategorized)
                 .build();
@@ -214,7 +224,7 @@ public class StorefrontMenuServiceImpl implements StorefrontMenuService {
         Tenant tenant = tenantRepository.findBySlug(slug)
                 .orElseThrow(() -> new ResourceNotFoundException("Restaurante no encontrado con slug: " + slug));
 
-        if (!Boolean.TRUE.equals(tenant.getIsActive())) {
+        if (!tenant.isEffectivelyActive()) {
             throw new ResourceNotFoundException("El restaurante '" + tenant.getName() + "' no se encuentra activo");
         }
         return tenant;
@@ -230,6 +240,13 @@ public class StorefrontMenuServiceImpl implements StorefrontMenuService {
         if (effectiveRule != null && !Boolean.TRUE.equals(effectiveRule.getIsBase())) {
             activePromotionName = effectiveRule.getName();
             discountPercentage = effectiveRule.getDiscountPercentage();
+            if (discountPercentage == null
+                    && basePrice != null && basePrice.compareTo(BigDecimal.ZERO) > 0
+                    && currentPrice != null && currentPrice.compareTo(basePrice) < 0) {
+                discountPercentage = basePrice.subtract(currentPrice)
+                        .multiply(new BigDecimal("100"))
+                        .divide(basePrice, 2, RoundingMode.HALF_UP);
+            }
         }
 
         Tax tax = product.getTax();

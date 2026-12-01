@@ -23,7 +23,11 @@ import lat.nexofood.api.modules.catalog.web.dto.request.ProductPriceRequest;
 import lat.nexofood.api.modules.catalog.web.dto.request.ProductRequest;
 import lat.nexofood.api.modules.catalog.web.dto.response.ProductResponse;
 import lat.nexofood.api.modules.catalog.web.mapper.ProductMapper;
+import lat.nexofood.api.modules.inventory.domain.ProductStock;
+import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockRepository;
 import lat.nexofood.api.modules.notification.application.service.NotificationService;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import lat.nexofood.api.modules.subscription.application.service.guard.SubscriptionGuard;
@@ -39,6 +43,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -53,6 +58,10 @@ public class ProductServiceImpl implements ProductService {
     private final ProductMapper productMapper;
     private final SubscriptionGuard subscriptionGuard;
     private final NotificationService notificationService;
+    private final ProductStockRepository productStockRepository;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Autowired
     public ProductServiceImpl(
@@ -62,7 +71,8 @@ public class ProductServiceImpl implements ProductService {
             TaxRepository taxRepository,
             ProductMapper productMapper,
             SubscriptionGuard subscriptionGuard,
-            @Autowired(required = false) NotificationService notificationService
+            @Autowired(required = false) NotificationService notificationService,
+            @Autowired(required = false) ProductStockRepository productStockRepository
     ) {
         this.productRepository = productRepository;
         this.tenantRepository = tenantRepository;
@@ -71,6 +81,19 @@ public class ProductServiceImpl implements ProductService {
         this.productMapper = productMapper;
         this.subscriptionGuard = subscriptionGuard;
         this.notificationService = notificationService;
+        this.productStockRepository = productStockRepository;
+    }
+
+    public ProductServiceImpl(
+            ProductRepository productRepository,
+            TenantRepository tenantRepository,
+            CategoryRepository categoryRepository,
+            TaxRepository taxRepository,
+            ProductMapper productMapper,
+            SubscriptionGuard subscriptionGuard,
+            NotificationService notificationService
+    ) {
+        this(productRepository, tenantRepository, categoryRepository, taxRepository, productMapper, subscriptionGuard, notificationService, null);
     }
 
     public ProductServiceImpl(
@@ -81,7 +104,7 @@ public class ProductServiceImpl implements ProductService {
             ProductMapper productMapper,
             SubscriptionGuard subscriptionGuard
     ) {
-        this(productRepository, tenantRepository, categoryRepository, taxRepository, productMapper, subscriptionGuard, null);
+        this(productRepository, tenantRepository, categoryRepository, taxRepository, productMapper, subscriptionGuard, null, null);
     }
 
     public ProductServiceImpl(
@@ -91,7 +114,7 @@ public class ProductServiceImpl implements ProductService {
             TaxRepository taxRepository,
             ProductMapper productMapper
     ) {
-        this(productRepository, tenantRepository, categoryRepository, taxRepository, productMapper, null, null);
+        this(productRepository, tenantRepository, categoryRepository, taxRepository, productMapper, null, null, null);
     }
 
     @Override
@@ -115,16 +138,31 @@ public class ProductServiceImpl implements ProductService {
         }
 
         validateInitialPrices(request);
-        if (request.stock() != null && request.stock() < 0) {
-            throw new BadRequestException("El stock del producto no puede ser negativo.");
-        }
 
         Product product = productMapper.toEntity(request, tenant, category, tax);
+        // Todo producto recién creado debe iniciar obligatoriamente con stock = 0 y costo = 0.00
+        product.setStock(0);
+        product.setCost(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP));
+
         Product savedProduct = productRepository.save(product);
-        if (notificationService != null) {
-            notificationService.checkAndNotifyProductStock(savedProduct != null ? savedProduct : product);
+        Product effectiveProduct = savedProduct != null ? savedProduct : product;
+
+        if (productStockRepository != null) {
+            ProductStock initialStock = ProductStock.builder()
+                    .tenant(tenant)
+                    .product(effectiveProduct)
+                    .currentStock(0)
+                    .build();
+            productStockRepository.save(initialStock);
         }
-        return productMapper.toResponse(savedProduct);
+
+        if (notificationService != null) {
+            notificationService.checkAndNotifyProductStock(effectiveProduct);
+        }
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_CREATED", effectiveProduct.getId(), null);
+        }
+        return productMapper.toResponse(effectiveProduct);
     }
 
     @Override
@@ -153,6 +191,12 @@ public class ProductServiceImpl implements ProductService {
         product.setName(request.name());
         product.setDescription(request.description());
         product.setImageUrl(request.imageUrl());
+        if (request.cost() != null) {
+            if (request.cost().compareTo(BigDecimal.ZERO) < 0) {
+                throw new BadRequestException("El costo del producto no puede ser negativo.");
+            }
+            product.setCost(request.cost().setScale(2, RoundingMode.HALF_UP));
+        }
         if (request.stock() != null) {
             product.updateStock(request.stock());
         }
@@ -165,10 +209,20 @@ public class ProductServiceImpl implements ProductService {
         }
 
         Product updatedProduct = productRepository.save(product);
-        if (notificationService != null) {
-            notificationService.checkAndNotifyProductStock(updatedProduct != null ? updatedProduct : product);
+        Product effectiveProduct = updatedProduct != null ? updatedProduct : product;
+        if (request.stock() != null) {
+            syncProductStockRow(effectiveProduct, tenantId);
         }
-        return productMapper.toResponse(updatedProduct);
+        if (notificationService != null) {
+            notificationService.checkAndNotifyProductStock(effectiveProduct);
+        }
+        if (realtimeEventPublisher != null) {
+            if (request.stock() != null) {
+                realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "PRODUCT_STOCK_UPDATED", effectiveProduct.getId(), null);
+            }
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_UPDATED", effectiveProduct.getId(), null);
+        }
+        return productMapper.toResponse(effectiveProduct);
     }
 
     @Override
@@ -300,6 +354,9 @@ public class ProductServiceImpl implements ProductService {
 
         product.setIsAvailable(isAvailable);
         Product updated = productRepository.save(product);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_AVAILABILITY_UPDATED", productId, null);
+        }
         return productMapper.toResponse(updated);
     }
 
@@ -313,10 +370,31 @@ public class ProductServiceImpl implements ProductService {
 
         product.updateStock(stock);
         Product updated = productRepository.save(product);
+        Product effectiveProduct = updated != null ? updated : product;
+        syncProductStockRow(effectiveProduct, tenantId);
         if (notificationService != null) {
-            notificationService.checkAndNotifyProductStock(updated != null ? updated : product);
+            notificationService.checkAndNotifyProductStock(effectiveProduct);
         }
-        return productMapper.toResponse(updated);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "PRODUCT_STOCK_UPDATED", effectiveProduct.getId(), null);
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_STOCK_UPDATED", effectiveProduct.getId(), null);
+        }
+        return productMapper.toResponse(effectiveProduct);
+    }
+
+    private void syncProductStockRow(Product product, UUID tenantId) {
+        if (productStockRepository == null || product == null || product.getId() == null) {
+            return;
+        }
+        ProductStock productStock = productStockRepository.findByProductIdAndTenantIdForUpdate(product.getId(), tenantId)
+                .or(() -> productStockRepository.findByProductIdAndTenantId(product.getId(), tenantId))
+                .orElseGet(() -> ProductStock.builder()
+                        .tenant(product.getTenant())
+                        .product(product)
+                        .currentStock(0)
+                        .build());
+        productStock.updateStock(product.getStock() != null ? product.getStock() : 0);
+        productStockRepository.save(productStock);
     }
 
     @Override
@@ -328,6 +406,9 @@ public class ProductServiceImpl implements ProductService {
 
         product.setIsAvailable(false);
         productRepository.save(product);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_DELETED", productId, null);
+        }
     }
 
     private void validateSubscriptionProductLimit(UUID tenantId) {

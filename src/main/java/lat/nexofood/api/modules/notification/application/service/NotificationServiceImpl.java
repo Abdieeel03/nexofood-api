@@ -19,7 +19,9 @@ import lat.nexofood.api.modules.notification.web.dto.response.NotificationRespon
 import lat.nexofood.api.modules.notification.web.dto.response.NotificationStreamTicketResponse;
 import lat.nexofood.api.modules.notification.web.dto.response.UnreadNotificationCountResponse;
 import lat.nexofood.api.modules.notification.web.mapper.NotificationMapper;
+import lat.nexofood.api.modules.order.domain.DeliveryType;
 import lat.nexofood.api.modules.order.domain.Order;
+import lat.nexofood.api.modules.order.domain.OrderStatus;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantMember;
 import lat.nexofood.api.modules.store.domain.TenantStaffRole;
@@ -479,17 +481,13 @@ public class NotificationServiceImpl implements NotificationService {
     @Override
     @Transactional
     public void notifyOrderStatusChanged(Order order) {
-        if (order == null || order.getCustomer() == null || order.getCustomer().getUser() == null) {
+        if (order == null) {
             return;
         }
 
-        User customerUser = order.getCustomer().getUser();
         String orderRef = order.getOrderNumber() != null ? order.getOrderNumber() : String.valueOf(order.getId());
         String statusName = order.getStatus() != null ? order.getStatus().name() : "";
         String storeName = order.getTenant() != null ? order.getTenant().getName() : "el restaurante";
-
-        String title = "Actualización de tu pedido #" + orderRef;
-        String message = "Tu pedido #" + orderRef + " en '" + storeName + "' cambió al estado: " + statusName + ".";
 
         Map<String, Object> metadata = new LinkedHashMap<>();
         if (order.getId() != null) {
@@ -501,19 +499,54 @@ public class NotificationServiceImpl implements NotificationService {
         if (order.getStatus() != null) {
             metadata.put("status", order.getStatus().name());
         }
+        if (order.getDeliveryType() != null) {
+            metadata.put("deliveryType", order.getDeliveryType().name());
+        }
+        if (order.getTableNumber() != null && !order.getTableNumber().isBlank()) {
+            metadata.put("tableNumber", order.getTableNumber());
+        }
 
-        createNotification(
-                customerUser,
-                order.getTenant(),
-                NotificationType.ORDER_STATUS_CHANGED,
-                title,
-                message,
-                false,
-                NotificationActionStatus.NONE,
-                order.getId(),
-                null,
-                metadata
-        );
+        if (order.getCustomer() != null && order.getCustomer().getUser() != null) {
+            User customerUser = order.getCustomer().getUser();
+            String title = "Actualización de tu pedido #" + orderRef;
+            String message = "Tu pedido #" + orderRef + " en '" + storeName + "' cambió al estado: " + statusName + ".";
+
+            createNotification(
+                    customerUser,
+                    order.getTenant(),
+                    NotificationType.ORDER_STATUS_CHANGED,
+                    title,
+                    message,
+                    false,
+                    NotificationActionStatus.NONE,
+                    order.getId(),
+                    null,
+                    metadata
+            );
+        }
+
+        if (order.getStatus() == OrderStatus.LISTO_PARA_ENTREGA
+                && order.getDeliveryType() != DeliveryType.DELIVERY
+                && order.getTenant() != null) {
+            String contextLabel = (order.getTableNumber() != null && !order.getTableNumber().isBlank())
+                    ? "Mesa " + order.getTableNumber()
+                    : (order.getDeliveryType() == DeliveryType.TAKEAWAY ? "Para llevar" : "Salón");
+            String waiterTitle = "Pedido listo para entrega: #" + orderRef;
+            String waiterMessage = "El pedido #" + orderRef + " (" + contextLabel + ") en '" + storeName
+                    + "' está listo para entrega.";
+            String dedupKey = order.getId() != null ? "WAITER_READY:" + order.getId() : null;
+
+            notifyTenantStaff(
+                    order.getTenant(),
+                    List.of(TenantStaffRole.MESERO),
+                    NotificationType.ORDER_STATUS_CHANGED,
+                    waiterTitle,
+                    waiterMessage,
+                    order.getId(),
+                    dedupKey,
+                    metadata
+            );
+        }
     }
 
     @Override

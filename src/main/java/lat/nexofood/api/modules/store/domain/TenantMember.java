@@ -21,7 +21,9 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.ToString;
 import org.hibernate.annotations.UuidGenerator;
+import org.locationtech.jts.geom.Point;
 
+import java.time.OffsetDateTime;
 import java.util.UUID;
 
 @Entity
@@ -64,4 +66,14 @@ public class TenantMember extends BaseEntity {
     @Column(name = "is_active", nullable = false)
     @Builder.Default
     private Boolean isActive = true;
+
+    @Column(name = "is_available")
+    @Builder.Default
+    private Boolean isAvailable = true;
+
+    @Column(name = "last_known_location", columnDefinition = "geometry(Point, 4326)")
+    private Point lastKnownLocation;
+
+    @Column(name = "last_location_at")
+    private OffsetDateTime lastLocationAt;
 }

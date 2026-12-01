@@ -104,4 +104,30 @@ class PaymentRefundServiceTest {
 
         verify(mercadoPagoClient, never()).refundOrder(any(), any(), any());
     }
+
+    @Test
+    @DisplayName("refundOrderPayment: pago interno de pedido en mesa (in_house_table_order) se marca REFUNDED localmente sin llamar a Mercado Pago")
+    void refundsInHouseTableOrderLocallyWithoutCallingMercadoPago() {
+        UUID orderId = UUID.randomUUID();
+        Order order = Order.builder().id(orderId).build();
+        Payment payment = Payment.builder()
+                .id(UUID.randomUUID())
+                .order(order)
+                .mpOrderId(null)
+                .status(PaymentStatus.APPROVED)
+                .statusDetail("in_house_table_order")
+                .amount(new BigDecimal("35.00"))
+                .build();
+
+        when(paymentRepository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.of(payment));
+
+        refundService.refundOrderPayment(order, "Pedido en mesa cancelado");
+
+        assertEquals(PaymentStatus.REFUNDED, payment.getStatus());
+        assertEquals("manual_refund", payment.getStatusDetail());
+        assertNotNull(payment.getRefundedAt());
+        assertEquals("Pedido en mesa cancelado", payment.getRefundReason());
+        verify(paymentRepository).save(payment);
+        verify(mercadoPagoClient, never()).refundOrder(any(), any(), any());
+    }
 }

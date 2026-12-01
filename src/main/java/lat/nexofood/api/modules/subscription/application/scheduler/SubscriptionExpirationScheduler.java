@@ -26,7 +26,7 @@ public class SubscriptionExpirationScheduler {
     private final SubscriptionRepository subscriptionRepository;
     private final TenantRepository tenantRepository;
 
-    @Scheduled(cron = "${nexofood.subscription.expiration-cron:0 0 0 * * *}")
+    @Scheduled(cron = "${nexofood.subscription.expiration-cron:0 */5 * * * *}")
     @Transactional
     public int processExpiredSubscriptions() {
         OffsetDateTime now = OffsetDateTime.now();

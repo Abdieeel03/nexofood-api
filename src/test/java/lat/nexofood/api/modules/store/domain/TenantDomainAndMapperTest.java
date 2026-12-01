@@ -1,5 +1,6 @@
 package lat.nexofood.api.modules.store.domain;
 
+import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.store.application.service.tenant.UpdateTenantService;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
@@ -14,12 +15,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.math.BigDecimal;
 import java.time.LocalTime;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
@@ -124,5 +127,77 @@ class TenantDomainAndMapperTest {
         assertEquals(LocalTime.of(0, 0), updated.openingTime());
         assertEquals(LocalTime.of(0, 0), updated.closingTime());
         assertTrue(updated.isOpen());
+        assertTrue(updated.deliveryEnabled());
+        assertTrue(updated.takeawayEnabled());
+        assertTrue(updated.dineInEnabled());
+    }
+
+    @Test
+    @DisplayName("UpdateTenantService exige al menos una modalidad de atención habilitada")
+    void updateTenantServiceRequiresAtLeastOneModality() {
+        UUID tenantId = UUID.randomUUID();
+        Tenant tenant = Tenant.builder()
+                .id(tenantId)
+                .name("Chifa Nexo")
+                .slug("chifa-nexo")
+                .deliveryEnabled(true)
+                .takeawayEnabled(true)
+                .dineInEnabled(true)
+                .build();
+
+        when(tenantRepository.findById(tenantId)).thenReturn(Optional.of(tenant));
+
+        UpdateTenantService updateTenantService = new UpdateTenantService(tenantRepository, tenantMapper);
+        TenantUpdateRequest invalidRequest = TenantUpdateRequest.builder()
+                .deliveryEnabled(false)
+                .takeawayEnabled(false)
+                .dineInEnabled(false)
+                .build();
+
+        assertThrows(BadRequestException.class, () -> updateTenantService.execute(tenantId, invalidRequest));
+    }
+
+    @Test
+    @DisplayName("UpdateTenantService actualiza y limpia freeDeliveryMinSubtotal y maxDeliveryFee y valida tope >= base")
+    void updateTenantServiceHandlesDeliveryPricingRules() {
+        UUID tenantId = UUID.randomUUID();
+        Tenant tenant = Tenant.builder()
+                .id(tenantId)
+                .name("Chifa Nexo")
+                .slug("chifa-nexo")
+                .defaultDeliveryFee(new BigDecimal("5.00"))
+                .deliveryEnabled(true)
+                .takeawayEnabled(true)
+                .dineInEnabled(true)
+                .build();
+
+        when(tenantRepository.findById(tenantId)).thenReturn(Optional.of(tenant));
+        when(tenantRepository.save(any(Tenant.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        UpdateTenantService updateTenantService = new UpdateTenantService(tenantRepository, tenantMapper);
+
+        TenantUpdateRequest setRules = TenantUpdateRequest.builder()
+                .name("Chifa Nexo")
+                .freeDeliveryMinSubtotal(new BigDecimal("60.00"))
+                .maxDeliveryFee(new BigDecimal("12.00"))
+                .build();
+        TenantResponse withRules = updateTenantService.execute(tenantId, setRules);
+        assertEquals(new BigDecimal("60.00"), withRules.freeDeliveryMinSubtotal());
+        assertEquals(new BigDecimal("12.00"), withRules.maxDeliveryFee());
+
+        TenantUpdateRequest clearRules = TenantUpdateRequest.builder()
+                .name("Chifa Nexo")
+                .clearFreeDeliveryMinSubtotal(true)
+                .clearMaxDeliveryFee(true)
+                .build();
+        TenantResponse cleared = updateTenantService.execute(tenantId, clearRules);
+        assertEquals(null, cleared.freeDeliveryMinSubtotal());
+        assertEquals(null, cleared.maxDeliveryFee());
+
+        TenantUpdateRequest invalidCap = TenantUpdateRequest.builder()
+                .name("Chifa Nexo")
+                .maxDeliveryFee(new BigDecimal("3.00"))
+                .build();
+        assertThrows(BadRequestException.class, () -> updateTenantService.execute(tenantId, invalidCap));
     }
 }

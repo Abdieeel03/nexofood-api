@@ -47,6 +47,15 @@ management:
 nexofood:
   crypto:
     master-key: ${CRYPTO_MASTER_KEY}
+  lookup:
+    enabled: ${DOCUMENT_LOOKUP_ENABLED:true}
+    provider: ${DOCUMENT_LOOKUP_PROVIDER:DECOLECTA}
+    token: ${DOCUMENT_LOOKUP_TOKEN:}
+    decolecta-base-url: ${DECOLECTA_BASE_URL:https://api.decolecta.com}
+    apisperu-base-url: ${APISPERU_BASE_URL:https://dniruc.apisperu.com}
+    timeout-ms: ${DOCUMENT_LOOKUP_TIMEOUT_MS:5000}
+    ruc-cache-days: ${DOCUMENT_LOOKUP_RUC_CACHE_DAYS:7}
+    dni-cache-days: ${DOCUMENT_LOOKUP_DNI_CACHE_DAYS:30}
 
 mercadopago:
   api-base-url: ${MP_API_BASE_URL:https://api.mercadopago.com}
@@ -69,6 +78,7 @@ mercadopago:
 app:
   frontend:
     base-url: ${FRONTEND_URL:http://localhost:5173}
+    store-base-url-pattern: ${FRONTEND_STORE_BASE_URL_PATTERN:}
     order-result-path: ${FRONTEND_ORDER_RESULT_PATH:/store/{slug}/checkout/result}
     subscription-result-path: ${FRONTEND_SUBSCRIPTION_RESULT_PATH:/dashboard/subscription/result}
     mp-connect-result-path: ${FRONTEND_MP_CONNECT_RESULT_PATH:/dashboard/settings/payments}
@@ -84,6 +94,7 @@ app:
     rate-limit:
       enabled: ${RATE_LIMIT_ENABLED:true}
       capacity: ${RATE_LIMIT_CAPACITY:10}
+      refresh-capacity: ${RATE_LIMIT_REFRESH_CAPACITY:120}
       refill-seconds: ${RATE_LIMIT_REFILL_SECONDS:60}
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:5173}
@@ -98,14 +109,28 @@ app:
     pickup-buffer-minutes: ${TRACKING_PICKUP_BUFFER_MINUTES:3}
     dropoff-buffer-minutes: ${TRACKING_DROPOFF_BUFFER_MINUTES:2}
     min-eta-minutes: ${TRACKING_MIN_ETA_MINUTES:2}
-    min-ping-interval-seconds: ${TRACKING_MIN_PING_INTERVAL_SECONDS:5}
+    min-ping-interval-seconds: ${TRACKING_MIN_PING_INTERVAL_SECONDS:1}
     poll-interval-seconds: ${TRACKING_POLL_INTERVAL_SECONDS:15}
     stale-after-seconds: ${TRACKING_STALE_AFTER_SECONDS:60}
     max-plausible-speed-kmh: ${TRACKING_MAX_PLAUSIBLE_SPEED_KMH:150.0}
     history-retention-days: ${TRACKING_HISTORY_RETENTION_DAYS:7}
     cleanup-cron: ${TRACKING_CLEANUP_CRON:0 30 3 * * *}
+    webhook:
+      secret: ${TRACKING_WEBHOOK_SECRET:dev-tracking-webhook-secret}
+    sse:
+      timeout-ms: ${TRACKING_SSE_TIMEOUT_MS:1800000}
+      heartbeat-interval-ms: ${TRACKING_SSE_HEARTBEAT_INTERVAL_MS:25000}
+      ticket-ttl-seconds: ${TRACKING_SSE_TICKET_TTL_SECONDS:30}
+      ticket-cleanup-interval-ms: ${TRACKING_SSE_TICKET_CLEANUP_INTERVAL_MS:60000}
+      max-connections-per-tenant: ${TRACKING_SSE_MAX_CONNECTIONS_PER_TENANT:10}
+      max-connections-per-order: ${TRACKING_SSE_MAX_CONNECTIONS_PER_ORDER:5}
+  delivery:
+    price-per-km: ${DELIVERY_PRICE_PER_KM:1.50}
   store:
     schedule-cron: ${STORE_SCHEDULE_CRON:0 * * * * *}
+  orders:
+    pending-expiration-minutes: ${ORDER_PENDING_EXPIRATION_MINUTES:5}
+    pending-expiration-cron: ${ORDER_PENDING_EXPIRATION_CRON:0 * * * * *}
   notifications:
     low-stock-threshold: ${LOW_STOCK_THRESHOLD:5}
     store-schedule-warning-minutes: ${STORE_SCHEDULE_WARNING_MINUTES:15}

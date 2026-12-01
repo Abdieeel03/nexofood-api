@@ -9,6 +9,7 @@ import lat.nexofood.api.common.security.TenantContext;
 import lat.nexofood.api.modules.cart.domain.Cart;
 import lat.nexofood.api.modules.cart.infrastructure.repository.CartItemRepository;
 import lat.nexofood.api.modules.cart.infrastructure.repository.CartRepository;
+import lat.nexofood.api.modules.catalog.application.service.ProductStockService;
 import lat.nexofood.api.modules.order.application.dto.OrderDraft;
 import lat.nexofood.api.modules.order.application.dto.OrderDraftItem;
 import lat.nexofood.api.modules.order.application.service.OrderService;
@@ -32,6 +33,8 @@ import lat.nexofood.api.modules.payment.web.dto.response.CheckoutPaymentResponse
 import lat.nexofood.api.modules.payment.web.dto.response.PaymentResponse;
 import lat.nexofood.api.modules.payment.web.dto.response.PaymentStatusResponse;
 import lat.nexofood.api.modules.payment.web.mapper.PaymentMapper;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.application.service.customer.CurrentCustomerResolver;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantCustomer;
@@ -47,7 +50,9 @@ import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -68,6 +73,10 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
     private final CurrentCustomerResolver currentCustomerResolver;
     private final PaymentMapper paymentMapper;
     private final TenantConnectionPreparer tenantConnectionPreparer;
+    private final ProductStockService productStockService;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Autowired
     public OrderPaymentServiceImpl(
@@ -83,7 +92,8 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
             FrontendProperties frontendProperties,
             CurrentCustomerResolver currentCustomerResolver,
             PaymentMapper paymentMapper,
-            @Autowired(required = false) TenantConnectionPreparer tenantConnectionPreparer
+            @Autowired(required = false) TenantConnectionPreparer tenantConnectionPreparer,
+            @Autowired(required = false) ProductStockService productStockService
     ) {
         this.paymentRepository = paymentRepository;
         this.orderService = orderService;
@@ -98,6 +108,40 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
         this.currentCustomerResolver = currentCustomerResolver;
         this.paymentMapper = paymentMapper;
         this.tenantConnectionPreparer = tenantConnectionPreparer;
+        this.productStockService = productStockService;
+    }
+
+    public OrderPaymentServiceImpl(
+            PaymentRepository paymentRepository,
+            OrderService orderService,
+            OrderRepository orderRepository,
+            CartRepository cartRepository,
+            CartItemRepository cartItemRepository,
+            MercadoPagoClient mercadoPagoClient,
+            MercadoPagoOAuthService oauthService,
+            PaymentRefundService paymentRefundService,
+            MercadoPagoProperties properties,
+            FrontendProperties frontendProperties,
+            CurrentCustomerResolver currentCustomerResolver,
+            PaymentMapper paymentMapper,
+            TenantConnectionPreparer tenantConnectionPreparer
+    ) {
+        this(
+                paymentRepository,
+                orderService,
+                orderRepository,
+                cartRepository,
+                cartItemRepository,
+                mercadoPagoClient,
+                oauthService,
+                paymentRefundService,
+                properties,
+                frontendProperties,
+                currentCustomerResolver,
+                paymentMapper,
+                tenantConnectionPreparer,
+                null
+        );
     }
 
     @Override
@@ -114,8 +158,16 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
                 ? draft.customerUserId()
                 : (customer.getUser() != null ? customer.getUser().getId() : customer.getId().getUserId());
 
-        // Cancelar intentos PENDING previos del mismo cliente en la tienda para evitar cobros duplicados
+        // Cancelar intentos PENDING previos del mismo cliente en la tienda y restaurar stock reservado
         cancelPreviousPendingAttempts(tenant, customerUserId, accessToken);
+
+        // Reservar atómicamente el stock de todos los productos del draft al iniciar el checkout
+        Map<UUID, Integer> quantitiesToReserve = extractQuantitiesFromDraft(draft);
+        boolean reservedStock = false;
+        if (productStockService != null && !quantitiesToReserve.isEmpty()) {
+            productStockService.consumeStock(tenant.getId(), quantitiesToReserve);
+            reservedStock = true;
+        }
 
         Duration expirationDuration = parseOrderExpirationDuration();
         OffsetDateTime expiresAt = OffsetDateTime.now().plus(expirationDuration);
@@ -131,6 +183,7 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
                 .currency(currency)
                 .checkoutSnapshot(draft)
                 .expiresAt(expiresAt)
+                .stockReserved(reservedStock)
                 .build();
 
         Payment savedPayment = paymentRepository.save(payment);
@@ -258,6 +311,7 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
                     } catch (BadRequestException | ResourceNotFoundException ex) {
                         log.error("Fallo irrecuperable al crear orden para el pago aprobado {} (mpOrderId={}). Se ejecuta reembolso automático.",
                                 payment.getId(), mpOrderId, ex);
+                        releaseReservedStockIfNecessary(payment);
                         paymentRepository.save(payment);
                         paymentRefundService.refundPaymentDirectly(payment, "order_creation_failed: " + ex.getMessage());
                         return;
@@ -271,12 +325,29 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
                 Order linkedOrder = payment.getOrder();
                 if (linkedOrder != null && linkedOrder.getStatus() == OrderStatus.PENDIENTE) {
                     orderService.cancelPendingOrderFromRefund(linkedOrder);
+                } else if (linkedOrder == null) {
+                    releaseReservedStockIfNecessary(payment);
                 }
             } else if (payment.getStatus() != PaymentStatus.APPROVED && payment.getStatus() != PaymentStatus.REFUNDED) {
                 payment.setStatus(newStatus);
+                if ((newStatus == PaymentStatus.REJECTED
+                        || newStatus == PaymentStatus.CANCELED
+                        || newStatus == PaymentStatus.EXPIRED)
+                        && payment.getOrder() == null) {
+                    releaseReservedStockIfNecessary(payment);
+                }
             }
 
             paymentRepository.save(payment);
+            if (realtimeEventPublisher != null && tenant.getId() != null) {
+                realtimeEventPublisher.publish(
+                        tenant.getId(),
+                        RealtimeTopic.PAYMENTS,
+                        "PAYMENT_STATUS_UPDATED",
+                        payment.getId(),
+                        payment.getStatus() != null ? Map.of("status", payment.getStatus().name()) : null
+                );
+            }
         } finally {
             if (previousTenantContext == null) {
                 TenantContext.clear();
@@ -448,17 +519,56 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
         );
 
         for (Payment prev : pendingPayments) {
-            if (prev.getMpOrderId() != null && !prev.getMpOrderId().isBlank()) {
+            Payment target = prev.getId() != null
+                    ? paymentRepository.findByIdForUpdate(prev.getId()).orElse(prev)
+                    : prev;
+            if (target.getStatus() != PaymentStatus.PENDING) {
+                continue;
+            }
+            if (target.getMpOrderId() != null && !target.getMpOrderId().isBlank()) {
                 try {
-                    mercadoPagoClient.cancelOrder(accessToken, "cancel-" + prev.getId(), prev.getMpOrderId());
+                    mercadoPagoClient.cancelOrder(accessToken, "cancel-" + target.getId(), target.getMpOrderId());
                 } catch (Exception ex) {
-                    log.debug("No se pudo cancelar en MP el intento previo {}: {}", prev.getMpOrderId(), ex.getMessage());
+                    log.debug("No se pudo cancelar en MP el intento previo {}: {}", target.getMpOrderId(), ex.getMessage());
                 }
             }
-            prev.setStatus(PaymentStatus.CANCELED);
-            prev.setStatusDetail("replaced_by_new_checkout");
-            paymentRepository.save(prev);
+            if (Boolean.TRUE.equals(target.getStockReserved()) && target.getOrder() == null) {
+                releaseReservedStockIfNecessary(target);
+            }
+            target.setStatus(PaymentStatus.CANCELED);
+            target.setStatusDetail("replaced_by_new_checkout");
+            paymentRepository.save(target);
+            if (realtimeEventPublisher != null && target.getTenant() != null && target.getTenant().getId() != null) {
+                realtimeEventPublisher.publish(target.getTenant().getId(), RealtimeTopic.PAYMENTS, "PAYMENT_CANCELED", target.getId(), null);
+            }
         }
+    }
+
+    private void releaseReservedStockIfNecessary(Payment payment) {
+        if (payment == null || !Boolean.TRUE.equals(payment.getStockReserved()) || payment.getOrder() != null) {
+            return;
+        }
+        UUID tenantId = payment.getTenant() != null
+                ? payment.getTenant().getId()
+                : (payment.getCheckoutSnapshot() != null ? payment.getCheckoutSnapshot().tenantId() : null);
+        Map<UUID, Integer> quantities = extractQuantitiesFromDraft(payment.getCheckoutSnapshot());
+        if (productStockService != null && tenantId != null && !quantities.isEmpty()) {
+            productStockService.restoreStock(tenantId, quantities);
+        }
+        payment.setStockReserved(false);
+    }
+
+    private Map<UUID, Integer> extractQuantitiesFromDraft(OrderDraft draft) {
+        Map<UUID, Integer> quantities = new LinkedHashMap<>();
+        if (draft == null || draft.items() == null) {
+            return quantities;
+        }
+        for (OrderDraftItem item : draft.items()) {
+            if (item != null && item.productId() != null && item.quantity() != null && item.quantity() > 0) {
+                quantities.merge(item.productId(), item.quantity(), Integer::sum);
+            }
+        }
+        return quantities;
     }
 
     private void clearCustomerCartAfterApprovedPayment(UUID tenantId, UUID customerUserId) {

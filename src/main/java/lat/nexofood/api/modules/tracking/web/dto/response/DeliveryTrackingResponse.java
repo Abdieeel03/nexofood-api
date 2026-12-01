@@ -1,5 +1,6 @@
 package lat.nexofood.api.modules.tracking.web.dto.response;
 
+import lat.nexofood.api.modules.order.domain.DeliveryStatus;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
 import lombok.Builder;
 
@@ -13,6 +14,7 @@ public record DeliveryTrackingResponse(
         UUID orderId,
         String orderNumber,
         OrderStatus orderStatus,
+        DeliveryStatus deliveryStatus,
         UUID tenantId,
         String tenantName,
         Double storeLatitude,

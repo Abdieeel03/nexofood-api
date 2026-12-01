@@ -21,6 +21,7 @@ public class CacheConfig {
     public static final String CACHE_STOREFRONT_MENU = "storefront_menu";
     public static final String CACHE_STOREFRONT_CATEGORIES = "storefront_categories";
     public static final String CACHE_SUBSCRIPTION_PLANS = "subscription_plans";
+    public static final String CACHE_DOCUMENT_LOOKUP = "document_lookup";
 
     @Bean
     public CacheManager cacheManager() {
@@ -52,6 +53,16 @@ public class CacheConfig {
                 Caffeine.newBuilder()
                         .maximumSize(50)
                         .expireAfterWrite(1, TimeUnit.HOURS)
+                        .recordStats()
+                        .build()
+        );
+
+        // Consultas RUC / DNI en RAM (12 horas de TTL, máx 2000 documentos)
+        cacheManager.registerCustomCache(
+                CACHE_DOCUMENT_LOOKUP,
+                Caffeine.newBuilder()
+                        .maximumSize(2000)
+                        .expireAfterWrite(12, TimeUnit.HOURS)
                         .recordStats()
                         .build()
         );

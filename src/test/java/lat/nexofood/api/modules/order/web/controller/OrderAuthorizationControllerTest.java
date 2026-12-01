@@ -11,7 +11,9 @@ import lat.nexofood.api.modules.order.domain.OrderStatus;
 import lat.nexofood.api.modules.order.web.dto.request.OrderAssignStaffRequest;
 import lat.nexofood.api.modules.order.web.dto.request.OrderCancelRequest;
 import lat.nexofood.api.modules.order.web.dto.request.OrderCheckoutRequest;
+import lat.nexofood.api.modules.order.web.dto.request.OrderItemRequest;
 import lat.nexofood.api.modules.order.web.dto.request.OrderStatusUpdateRequest;
+import lat.nexofood.api.modules.order.web.dto.request.TableOrderCreateRequest;
 import lat.nexofood.api.modules.order.web.dto.response.OrderResponse;
 import lat.nexofood.api.modules.payment.domain.PaymentStatus;
 import lat.nexofood.api.modules.payment.web.dto.response.CheckoutPaymentResponse;
@@ -176,13 +178,14 @@ class OrderAuthorizationControllerTest {
     }
 
     @Test
-    @DisplayName("OrderController Backoffice: restringe todos los endpoints (/orders, /kds, /my-deliveries, /{id}, /{id}/status, /{id}/assign) solo a OWNER o ADMIN")
+    @DisplayName("OrderController Backoffice: permite OWNER/ADMIN en todos los endpoints, permite MESERO en pedidos/mesa y lo bloquea en KDS/reparto")
     void backofficeOrderControllerEnforcesOwnerOrAdminOnly() throws Exception {
         UUID tenantId = UUID.randomUUID();
         UUID orderId = UUID.randomUUID();
         UUID staffId = UUID.randomUUID();
+        UUID productId = UUID.randomUUID();
 
-        // Aunque el usuario sea miembro / COCINERO / REPARTIDOR, sin rol OWNER o ADMIN todos los endpoints backoffice son denegados
+        // Aunque el usuario sea miembro / COCINERO / REPARTIDOR, sin rol OWNER/ADMIN/MESERO todos los endpoints backoffice son denegados
         when(tenantAccessService.isMember(tenantId)).thenReturn(true);
         when(tenantAccessService.hasAnyRole(tenantId, TenantStaffRole.OWNER, TenantStaffRole.ADMIN, TenantStaffRole.COCINERO))
                 .thenReturn(true);
@@ -190,9 +193,20 @@ class OrderAuthorizationControllerTest {
                 .thenReturn(true);
         when(tenantAccessService.hasAnyRole(tenantId, TenantStaffRole.OWNER, TenantStaffRole.ADMIN))
                 .thenReturn(false);
+        when(tenantAccessService.hasAnyRole(tenantId, TenantStaffRole.OWNER, TenantStaffRole.ADMIN, TenantStaffRole.MESERO))
+                .thenReturn(false);
 
         assertThrows(AccessDeniedException.class, () ->
-                proxiedOrderController.getOrders(tenantId, null, null, null, null, org.springframework.data.domain.PageRequest.of(0, 20))
+                proxiedOrderController.getOrders(tenantId, null, null, null, null, null, null, org.springframework.data.domain.PageRequest.of(0, 20))
+        );
+        assertThrows(AccessDeniedException.class, () ->
+                proxiedOrderController.createTableOrder(
+                        tenantId,
+                        TableOrderCreateRequest.builder()
+                                .tableNumber("Mesa 1")
+                                .items(List.of(OrderItemRequest.builder().productId(productId).quantity(1).build()))
+                                .build()
+                )
         );
         assertThrows(AccessDeniedException.class, () ->
                 proxiedOrderController.getKitchenOrders(tenantId)
@@ -209,10 +223,54 @@ class OrderAuthorizationControllerTest {
                 )
         );
         assertThrows(AccessDeniedException.class, () ->
+                proxiedOrderController.releasePendingOrder(tenantId, orderId)
+        );
+        assertThrows(AccessDeniedException.class, () ->
                 proxiedOrderController.assignDeliveryStaff(
                         tenantId, orderId, new OrderAssignStaffRequest(staffId)
                 )
         );
+
+        // Con rol MESERO puede consultar pedidos, registrar pedido en mesa y actualizar estado, pero sigue bloqueado en KDS, reparto y liberación
+        when(tenantAccessService.hasAnyRole(tenantId, TenantStaffRole.OWNER, TenantStaffRole.ADMIN, TenantStaffRole.MESERO))
+                .thenReturn(true);
+        assertThrows(AccessDeniedException.class, () ->
+                proxiedOrderController.getKitchenOrders(tenantId)
+        );
+        assertThrows(AccessDeniedException.class, () ->
+                proxiedOrderController.getMyAssignedDeliveries(tenantId, null)
+        );
+        assertThrows(AccessDeniedException.class, () ->
+                proxiedOrderController.releasePendingOrder(tenantId, orderId)
+        );
+        assertThrows(AccessDeniedException.class, () ->
+                proxiedOrderController.assignDeliveryStaff(
+                        tenantId, orderId, new OrderAssignStaffRequest(staffId)
+                )
+        );
+
+        when(orderService.createTableOrder(eq(tenantId), any())).thenReturn(
+                OrderResponse.builder()
+                        .id(orderId)
+                        .orderNumber("ORD-000002")
+                        .deliveryType(DeliveryType.DINE_IN)
+                        .tableNumber("Mesa 4")
+                        .status(OrderStatus.PENDIENTE)
+                        .build()
+        );
+
+        TableOrderCreateRequest tableRequest = TableOrderCreateRequest.builder()
+                .tableNumber("Mesa 4")
+                .paymentMethod("EFECTIVO")
+                .items(List.of(OrderItemRequest.builder().productId(productId).quantity(2).build()))
+                .build();
+
+        mockMvc.perform(post("/api/v1/tenants/" + tenantId + "/orders/table")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(tableRequest)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.tableNumber").value("Mesa 4"))
+                .andExpect(jsonPath("$.data.deliveryType").value("DINE_IN"));
 
         // Con rol OWNER o ADMIN todos los endpoints backoffice responden 200 OK
         when(tenantAccessService.hasAnyRole(tenantId, TenantStaffRole.OWNER, TenantStaffRole.ADMIN))

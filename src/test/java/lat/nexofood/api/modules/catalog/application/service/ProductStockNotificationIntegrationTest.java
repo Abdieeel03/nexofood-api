@@ -162,7 +162,7 @@ class ProductStockNotificationIntegrationTest {
         productService.updateStock(tenantId, productId, 0);
 
         verify(notificationService).checkAndNotifyProductStock(org.mockito.ArgumentMatchers.argThat(
-                p -> "Limonada".equals(p.getName()) && Integer.valueOf(3).equals(p.getStock())
+                p -> "Limonada".equals(p.getName()) && Integer.valueOf(0).equals(p.getStock())
         ));
         verify(notificationService, org.mockito.Mockito.times(2)).checkAndNotifyProductStock(existing);
     }

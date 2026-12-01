@@ -180,4 +180,19 @@ class AuthControllerTest {
                 .andExpect(jsonPath("$.message").value("Token renovado exitosamente"))
                 .andExpect(jsonPath("$.data.refreshToken").value("mock-refresh-token"));
     }
+
+    @Test
+    @DisplayName("POST /api/v1/auth/logout - 200 OK y revoca el token")
+    void logoutShouldReturn200() throws Exception {
+        RefreshTokenRequest request = new RefreshTokenRequest("mock-refresh-token");
+
+        mockMvc.perform(post("/api/v1/auth/logout")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Sesión cerrada exitosamente"));
+
+        org.mockito.Mockito.verify(authService).logout(any(RefreshTokenRequest.class));
+    }
 }

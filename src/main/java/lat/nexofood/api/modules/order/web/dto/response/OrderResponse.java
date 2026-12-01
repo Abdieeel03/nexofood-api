@@ -1,5 +1,7 @@
 package lat.nexofood.api.modules.order.web.dto.response;
 
+import lat.nexofood.api.modules.order.domain.BillingType;
+import lat.nexofood.api.modules.order.domain.DeliveryStatus;
 import lat.nexofood.api.modules.order.domain.DeliveryType;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
 import lombok.Builder;
@@ -23,9 +25,21 @@ public record OrderResponse(
         UUID deliveryStaffId,
         String deliveryStaffName,
         String orderNumber,
+        BillingType billingType,
+        String dni,
+        String customerBillingName,
         String ruc,
+        String businessName,
+        String fiscalAddress,
+        String receiptNumber,
+        OffsetDateTime receiptIssuedAt,
+        String issuerRuc,
+        String issuerBusinessName,
+        String issuerFiscalAddress,
         DeliveryType deliveryType,
+        String tableNumber,
         OrderStatus status,
+        DeliveryStatus deliveryStatus,
         String deliveryAddress,
         Double deliveryLatitude,
         Double deliveryLongitude,

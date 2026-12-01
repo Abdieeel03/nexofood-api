@@ -6,6 +6,7 @@ import lat.nexofood.api.common.security.CurrentUserProvider;
 import lat.nexofood.api.common.security.TenantAccessService;
 import lat.nexofood.api.common.util.GeoUtils;
 import lat.nexofood.api.modules.identity.domain.User;
+import lat.nexofood.api.modules.order.domain.DeliveryStatus;
 import lat.nexofood.api.modules.order.domain.DeliveryType;
 import lat.nexofood.api.modules.order.domain.Order;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
@@ -137,7 +138,6 @@ class DeliveryTrackingServiceTest {
     void updateDriverLocationSavesPingAndRecalculatesEta() {
         when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
         when(currentUserProvider.getCurrentUserId()).thenReturn(driverUser.getId());
-        when(tenantAccessService.isSuperAdmin()).thenReturn(false);
         when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
                 .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
         when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
@@ -189,7 +189,6 @@ class DeliveryTrackingServiceTest {
 
         when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
         when(currentUserProvider.getCurrentUserId()).thenReturn(driverUser.getId());
-        when(tenantAccessService.isSuperAdmin()).thenReturn(false);
         when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
                 .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
         when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
@@ -214,7 +213,6 @@ class DeliveryTrackingServiceTest {
     void updateDriverLocationRejectsOtherDriverOrInvalidStatus() {
         when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
         when(currentUserProvider.getCurrentUserId()).thenReturn(UUID.randomUUID()); // otro repartidor
-        when(tenantAccessService.isSuperAdmin()).thenReturn(false);
         when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
                 .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
 
@@ -280,7 +278,7 @@ class DeliveryTrackingServiceTest {
                 "burger-bros", -12.1040, -77.0315
         );
         assertTrue(inside.withinCoverage());
-        assertEquals(new BigDecimal("6.50"), inside.deliveryFee());
+        assertEquals(new BigDecimal("9.98"), inside.deliveryFee());
         assertNotNull(inside.estimatedDeliveryMinutes());
         assertTrue(inside.message().contains("Tu pedido estará en tu casa en ~"));
 
@@ -291,6 +289,27 @@ class DeliveryTrackingServiceTest {
         assertFalse(outside.withinCoverage());
         assertNull(outside.estimatedDeliveryMinutes());
         assertTrue(outside.message().contains("fuera de la zona de cobertura"));
+
+        // Con tope máximo y umbral de envío gratis
+        tenant.setMaxDeliveryFee(new BigDecimal("8.00"));
+        tenant.setFreeDeliveryMinSubtotal(new BigDecimal("50.00"));
+
+        DeliveryEstimateResponse capped = trackingService.estimateDeliveryBySlug(
+                "burger-bros", -12.1040, -77.0315, new BigDecimal("35.00")
+        );
+        assertEquals(new BigDecimal("8.00"), capped.deliveryFee());
+        assertEquals(new BigDecimal("8.00"), capped.originalDeliveryFee());
+        assertTrue(capped.cappedByMaxFee());
+        assertFalse(capped.freeDeliveryApplied());
+        assertEquals(new BigDecimal("15.00"), capped.amountForFreeDelivery());
+
+        DeliveryEstimateResponse freeDelivery = trackingService.estimateDeliveryBySlug(
+                "burger-bros", -12.1040, -77.0315, new BigDecimal("50.00")
+        );
+        assertEquals(new BigDecimal("0.00"), freeDelivery.deliveryFee());
+        assertEquals(new BigDecimal("8.00"), freeDelivery.originalDeliveryFee());
+        assertTrue(freeDelivery.freeDeliveryApplied());
+        assertEquals(new BigDecimal("0.00"), freeDelivery.amountForFreeDelivery());
     }
 
     @Test
@@ -308,7 +327,6 @@ class DeliveryTrackingServiceTest {
                 .build();
 
         when(orderRepository.findByIdAndTenantId(order.getId(), tenant.getId())).thenReturn(Optional.of(order));
-        when(tenantAccessService.isSuperAdmin()).thenReturn(false);
         when(tenantAccessService.getCurrentUserRoleInTenant(tenant.getId()))
                 .thenReturn(Optional.of(TenantStaffRole.REPARTIDOR));
 
@@ -344,6 +362,81 @@ class DeliveryTrackingServiceTest {
                 tenant.getId(), order.getId(), false
         );
         assertEquals(order.getId(), ownerResp.orderId());
+    }
+
+    @Test
+    @DisplayName("broadcastOrderState y onOrderClosed: incluyen deliveryStatus y emiten tracking-update SSE incluso sin pings GPS")
+    void broadcastOrderStateAndOnOrderClosedEmitTrackingUpdateWithDeliveryStatus() {
+        TrackingSseService sseService = mock(TrackingSseService.class);
+        DeliveryTrackingMapper mapper = new DeliveryTrackingMapper(properties);
+        DeliveryTrackingServiceImpl sseTrackingService = new DeliveryTrackingServiceImpl(
+                trackingRepository,
+                historyRepository,
+                orderRepository,
+                tenantRepository,
+                new HaversineEtaProvider(properties, null),
+                properties,
+                mapper,
+                currentUserProvider,
+                tenantAccessService,
+                currentCustomerResolver,
+                sseService,
+                null
+        );
+
+        OffsetDateTime now = OffsetDateTime.now();
+        order.setStatus(OrderStatus.LISTO_PARA_ENTREGA);
+        order.setDeliveryStatus(DeliveryStatus.REPARTIDOR_LLEGO);
+        when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
+                .thenReturn(Optional.empty());
+
+        sseTrackingService.broadcastOrderState(order);
+
+        verify(sseService).broadcast(
+                eq(tenant.getId()),
+                eq(order.getId()),
+                argThat(resp -> resp.orderStatus() == OrderStatus.LISTO_PARA_ENTREGA
+                        && resp.deliveryStatus() == DeliveryStatus.REPARTIDOR_LLEGO
+                        && !resp.trackingActive())
+        );
+
+        order.setStatus(OrderStatus.ENTREGADO);
+        order.setDeliveryStatus(DeliveryStatus.ENTREGADO);
+        order.setDispatchedAt(now.minusMinutes(15));
+        order.setDeliveredAt(now);
+
+        sseTrackingService.onOrderClosed(order);
+
+        verify(sseService).broadcast(
+                eq(tenant.getId()),
+                eq(order.getId()),
+                argThat(resp -> resp.orderStatus() == OrderStatus.ENTREGADO
+                        && resp.deliveryStatus() == DeliveryStatus.ENTREGADO
+                        && resp.dispatchedAt() != null
+                        && resp.deliveredAt() != null
+                        && !resp.trackingActive())
+        );
+    }
+
+    @Test
+    @DisplayName("getOrderTrackingForCustomer: expone deliveryStatus para pedidos DELIVERY y NO_REPARTO cuando aplica")
+    void getOrderTrackingForCustomerIncludesDeliveryStatus() {
+        order.setStatus(OrderStatus.PENDIENTE);
+        order.setDeliveryStatus(DeliveryStatus.PENDIENTE_ASIGNACION);
+        when(currentCustomerResolver.resolveBySlug("pizzeria-don-mario")).thenReturn(tenantCustomer);
+        when(orderRepository.findByIdAndTenantIdAndCustomerUserId(order.getId(), tenant.getId(), customerUser.getId()))
+                .thenReturn(Optional.of(order));
+        when(trackingRepository.findByOrderIdAndTenantId(order.getId(), tenant.getId()))
+                .thenReturn(Optional.empty());
+
+        DeliveryTrackingResponse response = trackingService.getOrderTrackingForCustomer(
+                "pizzeria-don-mario",
+                order.getId()
+        );
+
+        assertEquals(OrderStatus.PENDIENTE, response.orderStatus());
+        assertEquals(DeliveryStatus.PENDIENTE_ASIGNACION, response.deliveryStatus());
+        assertFalse(response.trackingActive());
     }
 }
 

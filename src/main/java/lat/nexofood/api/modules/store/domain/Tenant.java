@@ -13,6 +13,7 @@ import jakarta.persistence.Table;
 import lat.nexofood.api.common.model.BaseEntity;
 import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.subscription.domain.Subscription;
+import lat.nexofood.api.modules.subscription.domain.SubscriptionStatus;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.EqualsAndHashCode;
@@ -65,6 +66,22 @@ public class Tenant extends BaseEntity {
     @Column(name = "ruc", length = 20)
     private String ruc;
 
+    @Column(name = "business_name", length = 255)
+    private String businessName;
+
+    @Column(name = "fiscal_address", length = 255)
+    private String fiscalAddress;
+
+    @Column(name = "ruc_status", length = 30)
+    private String rucStatus;
+
+    @Column(name = "ruc_condition", length = 30)
+    private String rucCondition;
+
+    @Column(name = "allow_invoice", nullable = false)
+    @Builder.Default
+    private Boolean allowInvoice = true;
+
     @Column(name = "logo_url", columnDefinition = "TEXT")
     private String logoUrl;
 
@@ -87,6 +104,12 @@ public class Tenant extends BaseEntity {
     @Column(name = "default_delivery_fee", precision = 10, scale = 2)
     @Builder.Default
     private BigDecimal defaultDeliveryFee = new BigDecimal("0.00");
+
+    @Column(name = "free_delivery_min_subtotal", precision = 10, scale = 2)
+    private BigDecimal freeDeliveryMinSubtotal;
+
+    @Column(name = "max_delivery_fee", precision = 10, scale = 2)
+    private BigDecimal maxDeliveryFee;
 
     @Column(name = "mp_access_token_enc", columnDefinition = "BYTEA")
     @Convert(converter = lat.nexofood.api.common.security.EncryptedStringConverter.class)
@@ -126,12 +149,47 @@ public class Tenant extends BaseEntity {
     @Builder.Default
     private Boolean isOpen = true;
 
+    @Column(name = "delivery_enabled", nullable = false)
+    @Builder.Default
+    private Boolean deliveryEnabled = true;
+
+    @Column(name = "takeaway_enabled", nullable = false)
+    @Builder.Default
+    private Boolean takeawayEnabled = true;
+
+    @Column(name = "dine_in_enabled", nullable = false)
+    @Builder.Default
+    private Boolean dineInEnabled = true;
+
     public boolean isMercadoPagoConnected() {
         return mpAccessToken != null && !mpAccessToken.isBlank();
     }
 
+    public boolean isBillingEnabled() {
+        return ruc != null && !ruc.isBlank();
+    }
+
+    public boolean allowsInvoice() {
+        return isBillingEnabled() && !Boolean.FALSE.equals(allowInvoice);
+    }
+
+    public boolean isSubscriptionExpiredOrInactive() {
+        if (subscription == null) {
+            return false;
+        }
+        SubscriptionStatus status = subscription.getStatus();
+        boolean statusValid = status == SubscriptionStatus.TRIAL || status == SubscriptionStatus.ACTIVE;
+        boolean notExpired = subscription.getEndDate() == null
+                || !subscription.getEndDate().isBefore(OffsetDateTime.now());
+        return !statusValid || !notExpired;
+    }
+
+    public boolean isEffectivelyActive() {
+        return Boolean.TRUE.equals(isActive) && !isSubscriptionExpiredOrInactive();
+    }
+
     public boolean isWithinOperatingHours(LocalTime currentTime) {
-        if (Boolean.FALSE.equals(isActive)) {
+        if (!isEffectivelyActive()) {
             return false;
         }
         if (openingTime == null || closingTime == null || currentTime == null) {

@@ -12,12 +12,15 @@ import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductReposit
 import lat.nexofood.api.modules.catalog.web.dto.request.ProductPriceRequest;
 import lat.nexofood.api.modules.catalog.web.dto.response.ProductPriceResponse;
 import lat.nexofood.api.modules.catalog.web.mapper.ProductPriceMapper;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.Arrays;
@@ -35,6 +38,9 @@ public class ProductPriceServiceImpl implements ProductPriceService {
     private final ProductRepository productRepository;
     private final ProductPriceMapper productPriceMapper;
     private final SecurityAuditLogger securityAuditLogger;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     public ProductPriceServiceImpl(
             ProductPriceRepository productPriceRepository,
@@ -103,6 +109,10 @@ public class ProductPriceServiceImpl implements ProductPriceService {
 
         ProductPrice candidate = productPriceMapper.toEntity(request, product);
         candidate.setId(null);
+        BigDecimal activeBasePrice = findActiveBasePrice(existingPrices, null);
+        candidate.setDiscountPercentage(resolveDiscountPercentage(
+                candidate.getPrice(), activeBasePrice, request.discountPercentage(), isBase
+        ));
 
         if (!isBase && isActive) {
             validateNoAmbiguousOverlap(candidate, existingPrices, null);
@@ -118,6 +128,9 @@ public class ProductPriceServiceImpl implements ProductPriceService {
                 productId.toString(),
                 "Creación de regla de precio '" + saved.getName() + "' con monto=" + saved.getPrice()
         );
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_PRICE_CREATED", saved.getId(), null);
+        }
         return productPriceMapper.toResponse(saved);
     }
 
@@ -153,7 +166,10 @@ public class ProductPriceServiceImpl implements ProductPriceService {
         existingPrice.setName(request.name());
         existingPrice.setPrice(request.price());
         existingPrice.setIsBase(newIsBase);
-        existingPrice.setDiscountPercentage(request.discountPercentage());
+        BigDecimal activeBasePrice = findActiveBasePrice(allPrices, priceId);
+        existingPrice.setDiscountPercentage(resolveDiscountPercentage(
+                request.price(), activeBasePrice, request.discountPercentage(), newIsBase
+        ));
         existingPrice.setStartDate(request.startDate());
         existingPrice.setEndDate(request.endDate());
         existingPrice.setStartTime(request.startTime());
@@ -173,6 +189,9 @@ public class ProductPriceServiceImpl implements ProductPriceService {
                 priceId.toString(),
                 "Actualización de precio en producto " + productId + " de " + previousAmount + " a " + updated.getPrice()
         );
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_PRICE_UPDATED", priceId, null);
+        }
         return productPriceMapper.toResponse(updated);
     }
 
@@ -199,6 +218,9 @@ public class ProductPriceServiceImpl implements ProductPriceService {
                 priceId.toString(),
                 "Eliminación de regla de precio '" + price.getName() + "' en producto " + productId
         );
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_PRICE_DELETED", priceId, null);
+        }
     }
 
     @Override
@@ -321,6 +343,33 @@ public class ProductPriceServiceImpl implements ProductPriceService {
     }
 
     private record TimeSegment(LocalTime start, LocalTime end) {}
+
+    private BigDecimal findActiveBasePrice(List<ProductPrice> prices, UUID excludeId) {
+        return prices.stream()
+                .filter(p -> excludeId == null || !excludeId.equals(p.getId()))
+                .filter(p -> Boolean.TRUE.equals(p.getIsBase()) && Boolean.TRUE.equals(p.getIsActive()))
+                .map(ProductPrice::getPrice)
+                .findFirst()
+                .orElse(null);
+    }
+
+    private BigDecimal resolveDiscountPercentage(
+            BigDecimal price,
+            BigDecimal basePrice,
+            BigDecimal requestedDiscountPercentage,
+            boolean isBase
+    ) {
+        if (isBase || requestedDiscountPercentage != null) {
+            return requestedDiscountPercentage;
+        }
+        if (basePrice != null && basePrice.compareTo(BigDecimal.ZERO) > 0
+                && price != null && price.compareTo(basePrice) < 0) {
+            return basePrice.subtract(price)
+                    .multiply(ONE_HUNDRED)
+                    .divide(basePrice, 2, RoundingMode.HALF_UP);
+        }
+        return null;
+    }
 
     private Product getProductOrThrow(UUID tenantId, UUID productId) {
         return productRepository.findByIdAndTenantId(productId, tenantId)

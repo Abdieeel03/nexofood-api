@@ -29,6 +29,7 @@ public class KitchenOrderMapper {
                 .id(order.getId())
                 .orderNumber(order.getOrderNumber())
                 .deliveryType(order.getDeliveryType())
+                .tableNumber(order.getTableNumber())
                 .status(order.getStatus())
                 .customerFirstName(extractFirstName(order.getCustomer()))
                 .notes(order.getNotes())

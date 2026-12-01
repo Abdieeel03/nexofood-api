@@ -15,12 +15,15 @@ CREATE EXTENSION IF NOT EXISTS "postgis";
 -- ------------------------------------------------------------------------------
 -- 2. DROP EXISTING TABLES & FUNCTIONS (Reverse Dependency Order)
 -- ------------------------------------------------------------------------------
+DROP TABLE IF EXISTS tenant_expenses CASCADE;
 DROP TABLE IF EXISTS notifications CASCADE;
 DROP TABLE IF EXISTS payments CASCADE;
 DROP TABLE IF EXISTS order_items CASCADE;
 DROP TABLE IF EXISTS orders CASCADE;
 DROP TABLE IF EXISTS cart_items CASCADE;
 DROP TABLE IF EXISTS carts CASCADE;
+DROP TABLE IF EXISTS product_stock_entries CASCADE;
+DROP TABLE IF EXISTS product_stock CASCADE;
 DROP TABLE IF EXISTS product_prices CASCADE;
 DROP TABLE IF EXISTS products CASCADE;
 DROP TABLE IF EXISTS taxes CASCADE;
@@ -126,6 +129,8 @@ CREATE TABLE subscription_plans (
     name               VARCHAR(100)   NOT NULL,
     price              NUMERIC(10, 2) NOT NULL,
     billing_cycle_days INTEGER        NOT NULL DEFAULT 30,
+    trial_days         INTEGER        NOT NULL DEFAULT 0
+        CONSTRAINT chk_subscription_plans_trial_days CHECK (trial_days >= 0),
     max_products       INTEGER,
     is_active          BOOLEAN        NOT NULL DEFAULT TRUE,
     created_at         TIMESTAMPTZ    NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -149,6 +154,7 @@ CREATE TABLE subscriptions (
     mp_preapproval_id     VARCHAR(100),
     mp_preapproval_status VARCHAR(50),
     cancel_at_period_end  BOOLEAN     NOT NULL DEFAULT FALSE,
+    trial_used            BOOLEAN     NOT NULL DEFAULT FALSE,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -198,13 +204,20 @@ CREATE TABLE tenants (
     name                 VARCHAR(150)          NOT NULL,
     slug                 VARCHAR(100)          NOT NULL UNIQUE,
     ruc                  VARCHAR(20),
+    business_name        VARCHAR(255),
+    fiscal_address       VARCHAR(255),
+    ruc_status           VARCHAR(30),
+    ruc_condition        VARCHAR(30),
+    allow_invoice        BOOLEAN               NOT NULL DEFAULT TRUE,
     logo_url             TEXT,
     banner_url           TEXT,
     phone                VARCHAR(20),
     address              TEXT,
     location             geometry(Point, 4326),
-    delivery_radius_km   NUMERIC(5, 2)         DEFAULT 5.00,
-    default_delivery_fee NUMERIC(10, 2)        DEFAULT 0.00,
+    delivery_radius_km         NUMERIC(5, 2)         DEFAULT 5.00,
+    default_delivery_fee       NUMERIC(10, 2)        DEFAULT 0.00,
+    free_delivery_min_subtotal NUMERIC(10, 2),
+    max_delivery_fee           NUMERIC(10, 2),
     mp_access_token_enc  BYTEA,
     mp_public_key_enc    BYTEA,
     mp_refresh_token_enc BYTEA,
@@ -215,8 +228,17 @@ CREATE TABLE tenants (
     opening_time         TIME,
     closing_time         TIME,
     is_open              BOOLEAN               NOT NULL DEFAULT TRUE,
+    delivery_enabled     BOOLEAN               NOT NULL DEFAULT TRUE,
+    takeaway_enabled     BOOLEAN               NOT NULL DEFAULT TRUE,
+    dine_in_enabled      BOOLEAN               NOT NULL DEFAULT TRUE,
     created_at           TIMESTAMPTZ           NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at           TIMESTAMPTZ           NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at           TIMESTAMPTZ           NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_tenants_at_least_one_modality
+        CHECK (delivery_enabled OR takeaway_enabled OR dine_in_enabled),
+    CONSTRAINT chk_tenants_free_delivery_min_subtotal
+        CHECK (free_delivery_min_subtotal IS NULL OR free_delivery_min_subtotal > 0),
+    CONSTRAINT chk_tenants_max_delivery_fee
+        CHECK (max_delivery_fee IS NULL OR max_delivery_fee >= 0)
 );
 
 CREATE INDEX idx_tenants_slug            ON tenants(slug);
@@ -235,7 +257,7 @@ CREATE TABLE tenant_members (
     tenant_id  UUID        NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     user_id    UUID        NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     role       VARCHAR(50) NOT NULL
-        CONSTRAINT chk_tenant_members_role CHECK (role IN ('OWNER', 'ADMIN', 'COCINERO', 'REPARTIDOR')),
+        CONSTRAINT chk_tenant_members_role CHECK (role IN ('OWNER', 'ADMIN', 'COCINERO', 'REPARTIDOR', 'MESERO')),
     is_active  BOOLEAN     NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -262,7 +284,7 @@ CREATE TABLE tenant_invitations (
     inviter_user_id UUID         REFERENCES users(id) ON DELETE SET NULL,
     invited_email   VARCHAR(255) NOT NULL,
     role            VARCHAR(50)  NOT NULL
-        CONSTRAINT chk_tenant_invitations_role CHECK (role IN ('OWNER', 'ADMIN', 'COCINERO', 'REPARTIDOR')),
+        CONSTRAINT chk_tenant_invitations_role CHECK (role IN ('OWNER', 'ADMIN', 'COCINERO', 'REPARTIDOR', 'MESERO')),
     status          VARCHAR(30)  NOT NULL DEFAULT 'PENDING'
         CONSTRAINT chk_tenant_invitations_status CHECK (status IN ('PENDING', 'ACCEPTED', 'REJECTED')),
     responded_at    TIMESTAMPTZ,
@@ -376,6 +398,8 @@ CREATE TABLE products (
     name         VARCHAR(150) NOT NULL,
     description  TEXT,
     image_url    TEXT,
+    cost         NUMERIC(10, 2) NOT NULL DEFAULT 0.00
+        CONSTRAINT chk_products_cost_non_negative CHECK (cost >= 0),
     stock        INTEGER      NOT NULL DEFAULT 0
         CONSTRAINT chk_products_stock_non_negative CHECK (stock >= 0),
     is_available BOOLEAN      NOT NULL DEFAULT TRUE,
@@ -432,6 +456,64 @@ CREATE INDEX idx_product_prices_days           ON product_prices USING GIN(days_
 CREATE TRIGGER trg_product_prices_updated_at
 BEFORE UPDATE ON product_prices
 FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- ==============================================================================
+-- 7B. MODULE: INVENTORY
+-- ==============================================================================
+
+-- Table: product_stock
+CREATE TABLE product_stock (
+    id            UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id     UUID        NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    product_id    UUID        NOT NULL UNIQUE,
+    current_stock INTEGER     NOT NULL DEFAULT 0
+        CONSTRAINT chk_product_stock_non_negative CHECK (current_stock >= 0),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uk_product_stock_id_tenant UNIQUE (id, tenant_id),
+    CONSTRAINT product_stock_product_tenant_fkey
+        FOREIGN KEY (product_id, tenant_id) REFERENCES products(id, tenant_id) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_product_stock_tenant_id ON product_stock(tenant_id);
+
+CREATE TRIGGER trg_product_stock_updated_at
+BEFORE UPDATE ON product_stock
+FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+ALTER TABLE product_stock ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON product_stock
+    USING (tenant_id::TEXT = (SELECT current_setting('app.current_tenant_id', true)));
+
+-- Table: product_stock_entries
+CREATE TABLE product_stock_entries (
+    id               UUID           PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id        UUID           NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    product_id       UUID           NOT NULL,
+    product_stock_id UUID           NOT NULL,
+    quantity         INTEGER        NOT NULL
+        CONSTRAINT chk_product_stock_entries_quantity_positive CHECK (quantity > 0),
+    unit_cost        NUMERIC(10, 2) NOT NULL
+        CONSTRAINT chk_product_stock_entries_unit_cost_non_negative CHECK (unit_cost >= 0),
+    total_cost       NUMERIC(12, 2) NOT NULL
+        CONSTRAINT chk_product_stock_entries_total_cost_non_negative CHECK (total_cost >= 0),
+    notes            VARCHAR(255),
+    created_by       UUID           REFERENCES users(id) ON DELETE SET NULL,
+    created_at       TIMESTAMPTZ    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT product_stock_entries_product_tenant_fkey
+        FOREIGN KEY (product_id, tenant_id) REFERENCES products(id, tenant_id) ON DELETE CASCADE,
+    CONSTRAINT product_stock_entries_stock_tenant_fkey
+        FOREIGN KEY (product_stock_id, tenant_id) REFERENCES product_stock(id, tenant_id) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_product_stock_entries_tenant_created   ON product_stock_entries(tenant_id, created_at DESC);
+CREATE INDEX idx_product_stock_entries_tenant_product   ON product_stock_entries(tenant_id, product_id, created_at DESC);
+CREATE INDEX idx_product_stock_entries_product_stock_id ON product_stock_entries(product_stock_id);
+CREATE INDEX idx_product_stock_entries_created_by       ON product_stock_entries(created_by);
+
+ALTER TABLE product_stock_entries ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON product_stock_entries
+    USING (tenant_id::TEXT = (SELECT current_setting('app.current_tenant_id', true)));
 
 -- ==============================================================================
 -- 8. MODULE: CART
@@ -526,9 +608,23 @@ CREATE TABLE orders (
     delivery_staff_id UUID                  REFERENCES users(id) ON DELETE SET NULL,
     address_id        UUID                  REFERENCES customer_addresses(id) ON DELETE SET NULL,
     order_number      VARCHAR(20)           NOT NULL,
-    ruc               VARCHAR(20),
-    delivery_type     VARCHAR(50)           NOT NULL DEFAULT 'DELIVERY'
+    billing_type      VARCHAR(20)
+        CONSTRAINT chk_orders_billing_type CHECK (billing_type IN ('BOLETA', 'FACTURA')),
+    dni                   VARCHAR(20),
+    customer_billing_name VARCHAR(255),
+    ruc                   VARCHAR(20),
+    business_name         VARCHAR(255),
+    fiscal_address        VARCHAR(255),
+    receipt_series        VARCHAR(4),
+    receipt_correlative   INTEGER,
+    receipt_number        VARCHAR(20),
+    receipt_issued_at     TIMESTAMPTZ,
+    issuer_ruc            VARCHAR(20),
+    issuer_business_name  VARCHAR(255),
+    issuer_fiscal_address VARCHAR(255),
+    delivery_type         VARCHAR(50)           NOT NULL DEFAULT 'DELIVERY'
         CONSTRAINT chk_orders_delivery_type CHECK (delivery_type IN ('DELIVERY', 'TAKEAWAY', 'DINE_IN')),
+    table_number          VARCHAR(30),
     status            VARCHAR(50)           NOT NULL DEFAULT 'PENDIENTE'
         CONSTRAINT chk_orders_status CHECK (status IN ('PENDIENTE', 'EN_PREPARACION', 'LISTO_PARA_ENTREGA', 'EN_CAMINO', 'ENTREGADO', 'CANCELADO')),
     delivery_address  TEXT,
@@ -550,6 +646,8 @@ CREATE INDEX idx_orders_customer_id        ON orders(customer_id);
 CREATE INDEX idx_orders_delivery_staff_id  ON orders(delivery_staff_id);
 CREATE INDEX idx_orders_address_id         ON orders(address_id);
 CREATE INDEX idx_orders_tenant_status      ON orders(tenant_id, status);
+CREATE INDEX idx_orders_tenant_status_created_at ON orders(tenant_id, status, created_at);
+CREATE UNIQUE INDEX uk_orders_tenant_receipt_number ON orders(tenant_id, receipt_number) WHERE receipt_number IS NOT NULL;
 CREATE INDEX idx_orders_delivery_location  ON orders USING GIST(delivery_location);
 
 CREATE TRIGGER trg_orders_updated_at
@@ -598,6 +696,8 @@ CREATE TABLE order_items (
     tax_id       UUID,
     product_name VARCHAR(150)   NOT NULL,
     unit_price   NUMERIC(10, 2) NOT NULL,
+    unit_cost    NUMERIC(10, 2) NOT NULL DEFAULT 0.00
+        CONSTRAINT chk_order_items_unit_cost_non_negative CHECK (unit_cost >= 0),
     quantity     INTEGER        NOT NULL,
     subtotal     NUMERIC(10, 2) GENERATED ALWAYS AS (quantity * unit_price) STORED,
     tax_rate     NUMERIC(5, 2)  NOT NULL DEFAULT 0.00,
@@ -655,19 +755,21 @@ CREATE TABLE payments (
     approved_at       TIMESTAMPTZ,
     refunded_at       TIMESTAMPTZ,
     refund_reason     TEXT,
+    stock_reserved    BOOLEAN        NOT NULL DEFAULT FALSE,
     created_at        TIMESTAMPTZ    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TIMESTAMPTZ    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT payments_tenant_customer_fkey
         FOREIGN KEY (tenant_id, customer_id) REFERENCES tenant_customers(tenant_id, user_id) ON DELETE RESTRICT
 );
 
-CREATE INDEX idx_payments_order_id       ON payments(order_id);
-CREATE INDEX idx_payments_tenant_id      ON payments(tenant_id);
-CREATE INDEX idx_payments_mp_order_id    ON payments(mp_order_id);
-CREATE INDEX idx_payments_mp_payment_id  ON payments(mp_payment_id);
-CREATE INDEX idx_payments_tenant_status  ON payments(tenant_id, status);
-CREATE INDEX idx_payments_customer       ON payments(tenant_id, customer_id);
-CREATE INDEX idx_payments_status_created ON payments(status, created_at);
+CREATE INDEX idx_payments_order_id           ON payments(order_id);
+CREATE INDEX idx_payments_tenant_id          ON payments(tenant_id);
+CREATE INDEX idx_payments_mp_order_id        ON payments(mp_order_id);
+CREATE INDEX idx_payments_mp_payment_id      ON payments(mp_payment_id);
+CREATE INDEX idx_payments_tenant_status      ON payments(tenant_id, status);
+CREATE INDEX idx_payments_customer           ON payments(tenant_id, customer_id);
+CREATE INDEX idx_payments_status_created     ON payments(status, created_at);
+CREATE INDEX idx_payments_pending_expires_at ON payments(expires_at) WHERE status = 'PENDING';
 
 CREATE TRIGGER trg_payments_updated_at
 BEFORE UPDATE ON payments
@@ -717,7 +819,80 @@ BEFORE UPDATE ON notifications
 FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
 -- ==============================================================================
--- 12. SECURITY HARDENING & FORCE ROW LEVEL SECURITY (FASE 9)
+-- 12. MODULE: ANALYTICS (EXPENSES & FINANCIAL DASHBOARD)
+-- ==============================================================================
+
+-- Table: tenant_expenses
+-- Gastos operativos, no operativos e impuestos del restaurante para cálculo de ganancia operativa y neta.
+CREATE TABLE tenant_expenses (
+    id           UUID           PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id    UUID           NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    created_by   UUID           REFERENCES users(id) ON DELETE SET NULL,
+    type         VARCHAR(30)    NOT NULL DEFAULT 'OPERATING'
+        CONSTRAINT chk_tenant_expenses_type CHECK (type IN ('OPERATING', 'NON_OPERATING', 'INCOME_TAX')),
+    category     VARCHAR(40)    NOT NULL DEFAULT 'OTHER'
+        CONSTRAINT chk_tenant_expenses_category CHECK (category IN (
+            'RENT', 'PAYROLL', 'UTILITIES', 'MARKETING', 'PACKAGING',
+            'PLATFORM_FEES', 'MAINTENANCE', 'INCOME_TAX', 'FINANCIAL', 'OTHER'
+        )),
+    description  VARCHAR(255)   NOT NULL,
+    amount       NUMERIC(10, 2) NOT NULL
+        CONSTRAINT chk_tenant_expenses_amount_positive CHECK (amount > 0),
+    expense_date DATE           NOT NULL,
+    notes        TEXT,
+    created_at   TIMESTAMPTZ    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at   TIMESTAMPTZ    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_tenant_expenses_tenant_date      ON tenant_expenses(tenant_id, expense_date DESC);
+CREATE INDEX idx_tenant_expenses_tenant_type_date ON tenant_expenses(tenant_id, type, expense_date);
+
+CREATE TRIGGER trg_tenant_expenses_updated_at
+BEFORE UPDATE ON tenant_expenses
+FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+ALTER TABLE tenant_expenses ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON tenant_expenses
+    USING (tenant_id::TEXT = (SELECT current_setting('app.current_tenant_id', true)));
+
+-- ==============================================================================
+-- 12.1 BILLING: CACHÉ DE CONSULTAS RUC/DNI Y CORRELATIVOS POR RESTAURANTE
+-- ==============================================================================
+
+CREATE TABLE document_lookup_cache (
+    document_type   VARCHAR(10)  NOT NULL,
+    document_number VARCHAR(15)  NOT NULL,
+    full_name       VARCHAR(255) NOT NULL,
+    fiscal_address  VARCHAR(255),
+    status          VARCHAR(30),
+    condition       VARCHAR(30),
+    expires_at      TIMESTAMPTZ  NOT NULL,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (document_type, document_number)
+);
+
+CREATE TABLE tenant_receipt_counters (
+    tenant_id        UUID        NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    billing_type     VARCHAR(20) NOT NULL
+        CONSTRAINT chk_receipt_counter_billing_type CHECK (billing_type IN ('BOLETA', 'FACTURA')),
+    series           VARCHAR(4)  NOT NULL,
+    last_correlative INTEGER     NOT NULL DEFAULT 0,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, billing_type)
+);
+
+CREATE TRIGGER trg_tenant_receipt_counters_updated_at
+BEFORE UPDATE ON tenant_receipt_counters
+FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+ALTER TABLE tenant_receipt_counters ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON tenant_receipt_counters
+    USING (tenant_id::TEXT = current_setting('app.current_tenant_id', true));
+
+-- ==============================================================================
+-- 13. SECURITY HARDENING & FORCE ROW LEVEL SECURITY (FASE 9)
 -- ==============================================================================
 
 -- Forzar Row Level Security incluso para el propietario de las tablas
@@ -725,12 +900,16 @@ ALTER TABLE tenant_members      FORCE ROW LEVEL SECURITY;
 ALTER TABLE tenant_customers    FORCE ROW LEVEL SECURITY;
 ALTER TABLE categories          FORCE ROW LEVEL SECURITY;
 ALTER TABLE taxes               FORCE ROW LEVEL SECURITY;
-ALTER TABLE products            FORCE ROW LEVEL SECURITY;
-ALTER TABLE carts               FORCE ROW LEVEL SECURITY;
+ALTER TABLE products              FORCE ROW LEVEL SECURITY;
+ALTER TABLE product_stock         FORCE ROW LEVEL SECURITY;
+ALTER TABLE product_stock_entries FORCE ROW LEVEL SECURITY;
+ALTER TABLE carts                 FORCE ROW LEVEL SECURITY;
 ALTER TABLE cart_items          FORCE ROW LEVEL SECURITY;
 ALTER TABLE orders              FORCE ROW LEVEL SECURITY;
 ALTER TABLE order_items         FORCE ROW LEVEL SECURITY;
 ALTER TABLE payments            FORCE ROW LEVEL SECURITY;
+ALTER TABLE tenant_expenses     FORCE ROW LEVEL SECURITY;
+ALTER TABLE tenant_receipt_counters FORCE ROW LEVEL SECURITY;
 
 -- Rol de aplicación sin privilegios de superusuario ni evasión de RLS (NOBYPASSRLS)
 DO $$

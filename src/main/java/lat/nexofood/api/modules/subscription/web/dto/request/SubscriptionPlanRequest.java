@@ -27,6 +27,10 @@ public record SubscriptionPlanRequest(
         @Max(value = 3650, message = "El ciclo de facturación no puede superar los 3650 días")
         Integer billingCycleDays,
 
+        @Min(value = 0, message = "Los días de prueba no pueden ser negativos")
+        @Max(value = 365, message = "Los días de prueba no pueden superar los 365 días")
+        Integer trialDays,
+
         @Min(value = 1, message = "El límite de productos debe ser al menos 1")
         @Max(value = 1000000, message = "El límite de productos no puede superar 1,000,000")
         Integer maxProducts,

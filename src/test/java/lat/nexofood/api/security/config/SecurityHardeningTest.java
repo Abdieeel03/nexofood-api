@@ -203,4 +203,15 @@ class SecurityHardeningTest {
         assertThat(response.getBody().getMessage()).isEqualTo("Ocurrió un error interno en el servidor");
         assertThat(response.getBody().getEx()).isNull();
     }
+
+    @Test
+    @DisplayName("RefreshTokenService.execute debe declarar noRollbackFor = UnauthorizedException.class para persistir revocaciones")
+    void refreshTokenServiceShouldDeclareNoRollbackForUnauthorizedException() throws NoSuchMethodException {
+        var method = lat.nexofood.api.modules.identity.application.service.RefreshTokenService.class
+                .getMethod("execute", lat.nexofood.api.modules.identity.web.dto.request.RefreshTokenRequest.class);
+        var transactional = method.getAnnotation(org.springframework.transaction.annotation.Transactional.class);
+        assertThat(transactional).isNotNull();
+        assertThat(transactional.noRollbackFor())
+                .contains(UnauthorizedException.class);
+    }
 }

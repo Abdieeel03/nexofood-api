@@ -51,7 +51,7 @@ public class StoreRegisterService implements StoreRegisterUseCase {
         Tenant tenant = tenantRepository.findBySlug(tenantSlug)
                 .orElseThrow(() -> new ResourceNotFoundException("Restaurante no encontrado: " + tenantSlug));
 
-        if (!Boolean.TRUE.equals(tenant.getIsActive())) {
+        if (!tenant.isEffectivelyActive()) {
             throw new ResourceConflictException("El restaurante no está disponible en este momento");
         }
 

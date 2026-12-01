@@ -10,12 +10,14 @@ import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository
 import lat.nexofood.api.modules.subscription.application.scheduler.SubscriptionExpirationScheduler;
 import lat.nexofood.api.modules.subscription.application.service.guard.SubscriptionGuard;
 import lat.nexofood.api.modules.subscription.application.service.plan.SubscriptionPlanServiceImpl;
+import lat.nexofood.api.modules.subscription.application.service.subscription.SubscriptionBillingService;
 import lat.nexofood.api.modules.subscription.application.service.subscription.SubscriptionServiceImpl;
 import lat.nexofood.api.modules.subscription.domain.Subscription;
 import lat.nexofood.api.modules.subscription.domain.SubscriptionPlan;
 import lat.nexofood.api.modules.subscription.domain.SubscriptionStatus;
 import lat.nexofood.api.modules.subscription.infrastructure.repository.SubscriptionPlanRepository;
 import lat.nexofood.api.modules.subscription.infrastructure.repository.SubscriptionRepository;
+import lat.nexofood.api.modules.subscription.web.dto.request.SubscriptionCreateRequest;
 import lat.nexofood.api.modules.subscription.web.dto.request.SubscriptionPlanRequest;
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionPlanResponse;
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionResponse;
@@ -54,6 +56,9 @@ class SubscriptionModuleServicesTest {
     @Mock
     private CurrentUserProvider currentUserProvider;
 
+    @Mock
+    private SubscriptionBillingService subscriptionBillingService;
+
     private SubscriptionPlanMapper planMapper;
     private SubscriptionMapper subscriptionMapper;
     private SubscriptionPlanServiceImpl planService;
@@ -71,7 +76,8 @@ class SubscriptionModuleServicesTest {
                 planRepository,
                 tenantRepository,
                 currentUserProvider,
-                subscriptionMapper
+                subscriptionMapper,
+                subscriptionBillingService
         );
         subscriptionGuard = new SubscriptionGuard(tenantRepository);
         expirationScheduler = new SubscriptionExpirationScheduler(subscriptionRepository, tenantRepository);
@@ -84,6 +90,7 @@ class SubscriptionModuleServicesTest {
                 .name("Plan Pro")
                 .price(new BigDecimal("99.90"))
                 .billingCycleDays(30)
+                .trialDays(14)
                 .maxProducts(150)
                 .isActive(true)
                 .build();
@@ -99,6 +106,8 @@ class SubscriptionModuleServicesTest {
 
         assertNotNull(response.id());
         assertEquals("Plan Pro", response.name());
+        assertEquals(14, response.trialDays());
+        assertTrue(response.hasTrial());
         assertEquals(150, response.maxProducts());
         assertTrue(response.isActive());
     }
@@ -119,7 +128,7 @@ class SubscriptionModuleServicesTest {
     }
 
     @Test
-    @DisplayName("SubscriptionService.startTrial: inicia trial tomando usuario del token JWT")
+    @DisplayName("SubscriptionService.startTrial: inicia trial sin método de pago tomando usuario del token JWT")
     void startsTrialUsingAuthenticatedUser() {
         UUID userId = UUID.randomUUID();
         UUID planId = UUID.randomUUID();
@@ -129,27 +138,38 @@ class SubscriptionModuleServicesTest {
                 .id(planId)
                 .name("Plan Emprendedor")
                 .price(new BigDecimal("59.00"))
-                .billingCycleDays(14)
+                .billingCycleDays(30)
+                .trialDays(14)
                 .maxProducts(50)
                 .isActive(true)
                 .build();
 
         when(currentUserProvider.getCurrentUser()).thenReturn(user);
         when(subscriptionRepository.existsByUserIdAndStatusIn(eq(userId), any())).thenReturn(false);
+        when(subscriptionRepository.existsByUserIdAndTrialUsedTrue(userId)).thenReturn(false);
+        when(subscriptionRepository.findFirstByUserIdAndStatusInOrderByCreatedAtDesc(eq(userId), any()))
+                .thenReturn(Optional.empty());
         when(planRepository.findById(planId)).thenReturn(Optional.of(plan));
         when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> {
-            Subscription s = inv.getArgument(0);
-            s.setId(UUID.randomUUID());
-            return s;
+            Subscription saved = inv.getArgument(0);
+            if (saved.getId() == null) {
+                saved.setId(UUID.randomUUID());
+            }
+            return saved;
         });
 
-        SubscriptionResponse response = subscriptionService.startTrial(planId);
+        SubscriptionResponse response = subscriptionService.startTrial(
+                SubscriptionCreateRequest.builder()
+                        .planId(planId)
+                        .build()
+        );
 
         assertNotNull(response.id());
         assertEquals(userId, response.userId());
         assertEquals(SubscriptionStatus.TRIAL, response.status());
         assertEquals("Plan Emprendedor", response.plan().name());
         assertTrue(response.endDate().isAfter(response.startDate()));
+        verifyNoInteractions(subscriptionBillingService);
     }
 
     @Test
@@ -162,14 +182,20 @@ class SubscriptionModuleServicesTest {
         SubscriptionPlan inactivePlan = SubscriptionPlan.builder()
                 .id(planId)
                 .name("Plan Legacy")
+                .trialDays(14)
                 .isActive(false)
                 .build();
 
         when(currentUserProvider.getCurrentUser()).thenReturn(user);
         when(subscriptionRepository.existsByUserIdAndStatusIn(eq(userId), any())).thenReturn(false);
+        when(subscriptionRepository.existsByUserIdAndTrialUsedTrue(userId)).thenReturn(false);
         when(planRepository.findById(planId)).thenReturn(Optional.of(inactivePlan));
 
-        assertThrows(BadRequestException.class, () -> subscriptionService.startTrial(planId));
+        assertThrows(BadRequestException.class, () -> subscriptionService.startTrial(
+                SubscriptionCreateRequest.builder()
+                        .planId(planId)
+                        .build()
+        ));
     }
 
     @Test

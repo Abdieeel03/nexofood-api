@@ -11,6 +11,7 @@ import lat.nexofood.api.modules.subscription.domain.SubscriptionPlan;
 import lat.nexofood.api.modules.subscription.domain.SubscriptionStatus;
 import lat.nexofood.api.modules.subscription.infrastructure.repository.SubscriptionPlanRepository;
 import lat.nexofood.api.modules.subscription.infrastructure.repository.SubscriptionRepository;
+import lat.nexofood.api.modules.subscription.web.dto.request.SubscriptionCreateRequest;
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionResponse;
 import lat.nexofood.api.modules.subscription.web.mapper.SubscriptionMapper;
 import lombok.extern.slf4j.Slf4j;
@@ -20,7 +21,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
 import java.util.List;
-import java.util.UUID;
 
 @Slf4j
 @Service
@@ -29,6 +29,14 @@ public class SubscriptionServiceImpl implements SubscriptionService {
     private static final List<SubscriptionStatus> ACTIVE_STATUSES = List.of(
             SubscriptionStatus.TRIAL,
             SubscriptionStatus.ACTIVE
+    );
+
+    private static final List<SubscriptionStatus> PRIOR_SUBSCRIPTION_STATUSES = List.of(
+            SubscriptionStatus.TRIAL,
+            SubscriptionStatus.ACTIVE,
+            SubscriptionStatus.EXPIRED,
+            SubscriptionStatus.CANCELED,
+            SubscriptionStatus.PAST_DUE
     );
 
     private static final List<SubscriptionStatus> PRIORITY_LOOKUP_STATUSES = List.of(
@@ -80,34 +88,72 @@ public class SubscriptionServiceImpl implements SubscriptionService {
 
     @Override
     @Transactional
-    public SubscriptionResponse startTrial(UUID planId) {
+    public SubscriptionResponse startTrial(SubscriptionCreateRequest request) {
+        if (request == null || request.planId() == null) {
+            throw new BadRequestException("El ID del plan es obligatorio");
+        }
+
         User user = currentUserProvider.getCurrentUser();
 
         if (subscriptionRepository.existsByUserIdAndStatusIn(user.getId(), ACTIVE_STATUSES)) {
             throw new ResourceConflictException("El usuario ya cuenta con una suscripción vigente");
         }
 
-        SubscriptionPlan plan = planRepository.findById(planId)
+        if (subscriptionRepository.existsByUserIdAndTrialUsedTrue(user.getId())
+                || subscriptionRepository.existsByUserIdAndStatusIn(user.getId(), PRIOR_SUBSCRIPTION_STATUSES)) {
+            throw new ResourceConflictException("Ya utilizaste tu período de prueba gratuito anteriormente");
+        }
+
+        SubscriptionPlan plan = planRepository.findById(request.planId())
                 .orElseThrow(() -> new ResourceNotFoundException("Plan de suscripción no encontrado"));
 
         if (!Boolean.TRUE.equals(plan.getIsActive())) {
             throw new BadRequestException("El plan de suscripción seleccionado no está disponible");
         }
 
-        OffsetDateTime startDate = OffsetDateTime.now();
-        int days = plan.getBillingCycleDays() != null ? plan.getBillingCycleDays() : 30;
-        OffsetDateTime endDate = startDate.plusDays(days);
+        if (!plan.hasFreeTrial()) {
+            throw new BadRequestException("El plan seleccionado no cuenta con período de prueba gratuito");
+        }
 
-        Subscription subscription = subscriptionMapper.toEntity(
-                plan,
-                user,
-                SubscriptionStatus.TRIAL,
-                startDate,
-                endDate
-        );
+        OffsetDateTime now = OffsetDateTime.now();
+        int trialDays = plan.getTrialDays() != null ? plan.getTrialDays() : 0;
+        OffsetDateTime trialEndDate = now.plusDays(trialDays);
+
+        Subscription subscription = subscriptionRepository
+                .findFirstByUserIdAndStatusInOrderByCreatedAtDesc(user.getId(), List.of(SubscriptionStatus.PENDING))
+                .orElseGet(() -> subscriptionMapper.toEntity(
+                        plan,
+                        user,
+                        SubscriptionStatus.TRIAL,
+                        now,
+                        trialEndDate
+                ));
+
+        if (subscription.getId() != null
+                && subscription.getMpPreapprovalId() != null
+                && !subscription.getMpPreapprovalId().isBlank()
+                && subscriptionBillingService != null) {
+            try {
+                subscriptionBillingService.cancelPreapproval(subscription);
+            } catch (Exception ex) {
+                log.debug("No se pudo cancelar preapproval previo {} al iniciar trial sin pago: {}",
+                        subscription.getMpPreapprovalId(), ex.getMessage());
+            }
+            subscription.setMpPreapprovalId(null);
+            subscription.setMpPreapprovalStatus(null);
+        }
+
+        subscription.setPlan(plan);
+        subscription.setUser(user);
+        subscription.setStatus(SubscriptionStatus.TRIAL);
+        subscription.setTrialUsed(true);
+        subscription.setStartDate(now);
+        subscription.setEndDate(trialEndDate);
+        subscription.setCancelAtPeriodEnd(false);
 
         Subscription saved = subscriptionRepository.save(subscription);
-        log.info("Suscripción TRIAL iniciada con ID: {} para el usuario {}", saved.getId(), user.getId());
+        log.info("Suscripción TRIAL iniciada sin método de pago {} (fin del trial={}) para usuario {}",
+                saved.getId(), saved.getEndDate(), user.getId());
         return subscriptionMapper.toResponse(saved);
     }
 
@@ -153,18 +199,19 @@ public class SubscriptionServiceImpl implements SubscriptionService {
         }
 
         OffsetDateTime now = OffsetDateTime.now();
-        // Si es una suscripción pagada (ACTIVE) con período vigente, mantenemos el acceso abierto hasta endDate
-        if (subscription.getStatus() == SubscriptionStatus.ACTIVE
+        // Si la suscripción (TRIAL o ACTIVE) tiene período vigente, mantenemos el acceso abierto hasta endDate
+        if ((subscription.getStatus() == SubscriptionStatus.ACTIVE
+                || subscription.getStatus() == SubscriptionStatus.TRIAL)
                 && subscription.getEndDate() != null
                 && subscription.getEndDate().isAfter(now)) {
             subscription.setCancelAtPeriodEnd(true);
             Subscription saved = subscriptionRepository.save(subscription);
-            log.info("Suscripción pagada {} programada para cancelación al fin del período ({}) para el usuario {}",
-                    saved.getId(), saved.getEndDate(), user.getId());
+            log.info("Suscripción {} ({}) programada para cancelación al fin del período ({}) para el usuario {}",
+                    saved.getId(), saved.getStatus(), saved.getEndDate(), user.getId());
             return subscriptionMapper.toResponse(saved);
         }
 
-        // En caso de TRIAL (o suscripción ya vencida), se cancela y desactiva el restaurante de inmediato
+        // En caso de suscripción ya vencida, se cancela y desactiva el restaurante de inmediato
         subscription.setStatus(SubscriptionStatus.CANCELED);
         subscription.setCancelAtPeriodEnd(false);
         Subscription saved = subscriptionRepository.save(subscription);

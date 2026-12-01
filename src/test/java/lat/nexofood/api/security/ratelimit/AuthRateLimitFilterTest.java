@@ -87,4 +87,45 @@ class AuthRateLimitFilterTest {
         // Debe ser permitida porque no comparte el bucket con la IP 200.48.12.34
         assertThat(res2.getStatus()).isEqualTo(HttpStatus.OK.value());
     }
+
+    @Test
+    @DisplayName("Debe aplicar refresh-capacity diferenciado a /api/v1/auth/refresh permitiendo mayor cuota que login")
+    void shouldAllowHigherCapacityForRefreshEndpoint() throws Exception {
+        // Capacidad 2 para login, 5 para refresh
+        AuthRateLimitService rateLimitService = new AuthRateLimitService(2, 5, 60);
+        AuthRateLimitFilter filter = new AuthRateLimitFilter(rateLimitService, true);
+        FilterChain filterChain = mock(FilterChain.class);
+
+        // Agotar las 2 solicitudes de login desde la IP 10.0.0.99
+        for (int i = 0; i < 2; i++) {
+            MockHttpServletRequest loginReq = new MockHttpServletRequest("POST", "/api/v1/auth/login");
+            loginReq.setRemoteAddr("10.0.0.99");
+            MockHttpServletResponse loginRes = new MockHttpServletResponse();
+            filter.doFilter(loginReq, loginRes, filterChain);
+            assertThat(loginRes.getStatus()).isEqualTo(HttpStatus.OK.value());
+        }
+
+        // La 3ra de login es bloqueada con 429
+        MockHttpServletRequest loginBlockedReq = new MockHttpServletRequest("POST", "/api/v1/auth/login");
+        loginBlockedReq.setRemoteAddr("10.0.0.99");
+        MockHttpServletResponse loginBlockedRes = new MockHttpServletResponse();
+        filter.doFilter(loginBlockedReq, loginBlockedRes, filterChain);
+        assertThat(loginBlockedRes.getStatus()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS.value());
+
+        // Sin embargo, las solicitudes a /api/v1/auth/refresh desde esa misma IP deben permitirse hasta 5 veces
+        for (int i = 0; i < 5; i++) {
+            MockHttpServletRequest refreshReq = new MockHttpServletRequest("POST", "/api/v1/auth/refresh");
+            refreshReq.setRemoteAddr("10.0.0.99");
+            MockHttpServletResponse refreshRes = new MockHttpServletResponse();
+            filter.doFilter(refreshReq, refreshRes, filterChain);
+            assertThat(refreshRes.getStatus()).isEqualTo(HttpStatus.OK.value());
+        }
+
+        // La 6ta de refresh es bloqueada con 429
+        MockHttpServletRequest refreshBlockedReq = new MockHttpServletRequest("POST", "/api/v1/auth/refresh");
+        refreshBlockedReq.setRemoteAddr("10.0.0.99");
+        MockHttpServletResponse refreshBlockedRes = new MockHttpServletResponse();
+        filter.doFilter(refreshBlockedReq, refreshBlockedRes, filterChain);
+        assertThat(refreshBlockedRes.getStatus()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS.value());
+    }
 }
