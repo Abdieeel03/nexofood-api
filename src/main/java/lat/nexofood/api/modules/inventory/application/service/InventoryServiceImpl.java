@@ -29,6 +29,8 @@ import lat.nexofood.api.modules.payment.domain.Payment;
 import lat.nexofood.api.modules.payment.domain.PaymentStatus;
 import lat.nexofood.api.modules.payment.infrastructure.mercadopago.MercadoPagoClient;
 import lat.nexofood.api.modules.payment.infrastructure.repository.PaymentRepository;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import lombok.extern.slf4j.Slf4j;
@@ -74,6 +76,9 @@ public class InventoryServiceImpl implements InventoryService {
     private final UserRepository userRepository;
     private final MercadoPagoClient mercadoPagoClient;
     private final MercadoPagoOAuthService mercadoPagoOAuthService;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Autowired
     public InventoryServiceImpl(
@@ -256,6 +261,9 @@ public class InventoryServiceImpl implements InventoryService {
         }
 
         ReleaseOutcome outcome = releaseLockedReservation(locked, tenantId);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "RESERVATION_RELEASED", paymentId, null);
+        }
         return toStockReservationResponses(tenantId, List.of(outcome.payment())).getFirst();
     }
 
@@ -304,6 +312,10 @@ public class InventoryServiceImpl implements InventoryService {
             ReleaseOutcome outcome = releaseLockedReservation(locked, tenantId);
             releasedCount++;
             restoredUnits += outcome.restoredUnits();
+        }
+
+        if (releasedCount > 0 && realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "RESERVATIONS_RELEASED");
         }
 
         return BulkReleaseReservationsResponse.builder()
@@ -589,6 +601,10 @@ public class InventoryServiceImpl implements InventoryService {
 
         if (notificationService != null) {
             notificationService.checkAndNotifyProductStock(effectiveProduct);
+        }
+
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "STOCK_ENTRY_CREATED", effectiveProduct.getId(), null);
         }
 
         return toEntryResponse(effectiveEntry, effectiveStock.getCurrentStock());

@@ -7,6 +7,8 @@ import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductReposit
 import lat.nexofood.api.modules.inventory.domain.ProductStock;
 import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockRepository;
 import lat.nexofood.api.modules.notification.application.service.NotificationService;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.stereotype.Service;
@@ -23,6 +25,9 @@ public class ProductStockServiceImpl implements ProductStockService {
     private final ProductRepository productRepository;
     private final ProductStockRepository productStockRepository;
     private final NotificationService notificationService;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Autowired
     public ProductStockServiceImpl(
@@ -89,6 +94,9 @@ public class ProductStockServiceImpl implements ProductStockService {
                 notificationService.checkAndNotifyProductStock(savedProduct != null ? savedProduct : product);
             }
         }
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "STOCK_CONSUMED");
+        }
     }
 
     @Override
@@ -124,6 +132,9 @@ public class ProductStockServiceImpl implements ProductStockService {
                             productStockRepository.save(productStock);
                         }
                     });
+        }
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "STOCK_RESTORED");
         }
     }
 

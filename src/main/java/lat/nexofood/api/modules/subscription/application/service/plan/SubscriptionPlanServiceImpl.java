@@ -85,6 +85,9 @@ public class SubscriptionPlanServiceImpl implements SubscriptionPlanService {
         plan.setName(normalizedName);
         plan.setPrice(request.price());
         plan.setBillingCycleDays(request.billingCycleDays() != null ? request.billingCycleDays() : 30);
+        if (request.trialDays() != null) {
+            plan.setTrialDays(request.trialDays());
+        }
         plan.setMaxProducts(request.maxProducts());
         if (request.isActive() != null) {
             plan.setIsActive(request.isActive());

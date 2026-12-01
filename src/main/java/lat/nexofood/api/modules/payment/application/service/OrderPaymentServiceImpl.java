@@ -33,6 +33,8 @@ import lat.nexofood.api.modules.payment.web.dto.response.CheckoutPaymentResponse
 import lat.nexofood.api.modules.payment.web.dto.response.PaymentResponse;
 import lat.nexofood.api.modules.payment.web.dto.response.PaymentStatusResponse;
 import lat.nexofood.api.modules.payment.web.mapper.PaymentMapper;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.application.service.customer.CurrentCustomerResolver;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantCustomer;
@@ -72,6 +74,9 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
     private final PaymentMapper paymentMapper;
     private final TenantConnectionPreparer tenantConnectionPreparer;
     private final ProductStockService productStockService;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Autowired
     public OrderPaymentServiceImpl(
@@ -334,6 +339,15 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
             }
 
             paymentRepository.save(payment);
+            if (realtimeEventPublisher != null && tenant.getId() != null) {
+                realtimeEventPublisher.publish(
+                        tenant.getId(),
+                        RealtimeTopic.PAYMENTS,
+                        "PAYMENT_STATUS_UPDATED",
+                        payment.getId(),
+                        payment.getStatus() != null ? Map.of("status", payment.getStatus().name()) : null
+                );
+            }
         } finally {
             if (previousTenantContext == null) {
                 TenantContext.clear();
@@ -524,6 +538,9 @@ public class OrderPaymentServiceImpl implements OrderPaymentService {
             target.setStatus(PaymentStatus.CANCELED);
             target.setStatusDetail("replaced_by_new_checkout");
             paymentRepository.save(target);
+            if (realtimeEventPublisher != null && target.getTenant() != null && target.getTenant().getId() != null) {
+                realtimeEventPublisher.publish(target.getTenant().getId(), RealtimeTopic.PAYMENTS, "PAYMENT_CANCELED", target.getId(), null);
+            }
         }
     }
 

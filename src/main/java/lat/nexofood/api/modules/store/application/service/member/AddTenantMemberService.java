@@ -12,6 +12,8 @@ import lat.nexofood.api.modules.identity.infrastructure.repository.UserRepositor
 import lat.nexofood.api.modules.notification.application.service.NotificationService;
 import lat.nexofood.api.modules.notification.domain.NotificationActionStatus;
 import lat.nexofood.api.modules.notification.domain.NotificationType;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.application.usecase.member.AddTenantMemberUseCase;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantInvitation;
@@ -25,6 +27,7 @@ import lat.nexofood.api.modules.store.web.dto.response.TenantMemberResponse;
 import lat.nexofood.api.modules.store.web.mapper.TenantMemberMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -46,6 +49,9 @@ public class AddTenantMemberService implements AddTenantMemberUseCase {
     private final TenantAccessService tenantAccessService;
     private final CurrentUserProvider currentUserProvider;
     private final NotificationService notificationService;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Override
     @Transactional
@@ -131,6 +137,10 @@ public class AddTenantMemberService implements AddTenantMemberUseCase {
 
         log.info("Invitación {} enviada al usuario {} ({}) para el tenant {} con rol {}",
                 savedInvitation.getId(), user.getId(), user.getEmail(), tenantId, request.role());
+
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.MEMBERS, "INVITATION_SENT", savedInvitation.getId(), null);
+        }
 
         return tenantMemberMapper.toInvitationResponse(savedInvitation);
     }

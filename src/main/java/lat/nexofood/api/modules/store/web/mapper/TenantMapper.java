@@ -24,6 +24,13 @@ public class TenantMapper {
                 .ownerId(tenant.getOwner() != null ? tenant.getOwner().getId() : null)
                 .name(tenant.getName())
                 .slug(tenant.getSlug())
+                .ruc(tenant.getRuc())
+                .businessName(tenant.getBusinessName())
+                .fiscalAddress(tenant.getFiscalAddress())
+                .rucStatus(tenant.getRucStatus())
+                .rucCondition(tenant.getRucCondition())
+                .allowInvoice(!Boolean.FALSE.equals(tenant.getAllowInvoice()))
+                .billingEnabled(tenant.isBillingEnabled())
                 .logoUrl(tenant.getLogoUrl())
                 .bannerUrl(tenant.getBannerUrl())
                 .phone(tenant.getPhone())
@@ -32,6 +39,8 @@ public class TenantMapper {
                 .longitude(GeoUtils.getLongitude(tenant.getLocation()))
                 .deliveryRadiusKm(tenant.getDeliveryRadiusKm())
                 .defaultDeliveryFee(tenant.getDefaultDeliveryFee())
+                .freeDeliveryMinSubtotal(tenant.getFreeDeliveryMinSubtotal())
+                .maxDeliveryFee(tenant.getMaxDeliveryFee())
                 .isMpConnected(tenant.isMercadoPagoConnected() || tenant.getMpConnectedAt() != null)
                 .onlinePaymentsEnabled(tenant.isMercadoPagoConnected())
                 .mpUserId(tenant.getMpUserId())
@@ -53,7 +62,7 @@ public class TenantMapper {
         if (tenant == null) {
             return false;
         }
-        return Boolean.TRUE.equals(tenant.getIsActive()) && !Boolean.FALSE.equals(tenant.getIsOpen());
+        return tenant.isEffectivelyActive() && !Boolean.FALSE.equals(tenant.getIsOpen());
     }
 
     public Tenant toEntity(TenantCreateRequest request, Subscription subscription, User owner) {
@@ -72,11 +81,14 @@ public class TenantMapper {
                 .location(GeoUtils.createPoint(request.latitude(), request.longitude()))
                 .deliveryRadiusKm(request.deliveryRadiusKm() != null ? request.deliveryRadiusKm() : new BigDecimal("5.00"))
                 .defaultDeliveryFee(request.defaultDeliveryFee() != null ? request.defaultDeliveryFee() : BigDecimal.ZERO)
+                .freeDeliveryMinSubtotal(request.freeDeliveryMinSubtotal())
+                .maxDeliveryFee(request.maxDeliveryFee())
                 .openingTime(request.openingTime())
                 .closingTime(request.closingTime())
                 .deliveryEnabled(request.deliveryEnabled() != null ? request.deliveryEnabled() : true)
                 .takeawayEnabled(request.takeawayEnabled() != null ? request.takeawayEnabled() : true)
                 .dineInEnabled(request.dineInEnabled() != null ? request.dineInEnabled() : true)
+                .allowInvoice(request.allowInvoice() != null ? request.allowInvoice() : true)
                 .build();
         tenant.syncOpenStatusWithSchedule(LocalTime.now());
         return tenant;

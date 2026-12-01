@@ -47,6 +47,15 @@ management:
 nexofood:
   crypto:
     master-key: ${CRYPTO_MASTER_KEY}
+  lookup:
+    enabled: ${DOCUMENT_LOOKUP_ENABLED:true}
+    provider: ${DOCUMENT_LOOKUP_PROVIDER:DECOLECTA}
+    token: ${DOCUMENT_LOOKUP_TOKEN:}
+    decolecta-base-url: ${DECOLECTA_BASE_URL:https://api.decolecta.com}
+    apisperu-base-url: ${APISPERU_BASE_URL:https://dniruc.apisperu.com}
+    timeout-ms: ${DOCUMENT_LOOKUP_TIMEOUT_MS:5000}
+    ruc-cache-days: ${DOCUMENT_LOOKUP_RUC_CACHE_DAYS:7}
+    dni-cache-days: ${DOCUMENT_LOOKUP_DNI_CACHE_DAYS:30}
 
 mercadopago:
   api-base-url: ${MP_API_BASE_URL:https://api.mercadopago.com}

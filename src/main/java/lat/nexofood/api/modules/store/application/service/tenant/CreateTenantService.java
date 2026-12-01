@@ -17,8 +17,8 @@ import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository
 import lat.nexofood.api.modules.store.web.dto.request.TenantCreateRequest;
 import lat.nexofood.api.modules.store.web.dto.response.TenantResponse;
 import lat.nexofood.api.modules.store.web.mapper.TenantMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -29,7 +29,6 @@ import java.util.Set;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class CreateTenantService implements CreateTenantUseCase {
 
     public static final Set<String> RESERVED_SUBDOMAINS = Set.of(
@@ -50,6 +49,34 @@ public class CreateTenantService implements CreateTenantUseCase {
     private final SubscriptionRepository subscriptionRepository;
     private final CurrentUserProvider currentUserProvider;
     private final TenantMapper tenantMapper;
+    private final TenantFiscalService tenantFiscalService;
+
+    public CreateTenantService(
+            TenantRepository tenantRepository,
+            TenantMemberRepository tenantMemberRepository,
+            SubscriptionRepository subscriptionRepository,
+            CurrentUserProvider currentUserProvider,
+            TenantMapper tenantMapper
+    ) {
+        this(tenantRepository, tenantMemberRepository, subscriptionRepository, currentUserProvider, tenantMapper, null);
+    }
+
+    @Autowired
+    public CreateTenantService(
+            TenantRepository tenantRepository,
+            TenantMemberRepository tenantMemberRepository,
+            SubscriptionRepository subscriptionRepository,
+            CurrentUserProvider currentUserProvider,
+            TenantMapper tenantMapper,
+            @Autowired(required = false) TenantFiscalService tenantFiscalService
+    ) {
+        this.tenantRepository = tenantRepository;
+        this.tenantMemberRepository = tenantMemberRepository;
+        this.subscriptionRepository = subscriptionRepository;
+        this.currentUserProvider = currentUserProvider;
+        this.tenantMapper = tenantMapper;
+        this.tenantFiscalService = tenantFiscalService;
+    }
 
     @Override
     @Transactional
@@ -102,7 +129,24 @@ public class CreateTenantService implements CreateTenantUseCase {
                     "Debe habilitar al menos una modalidad de atención (delivery, para llevar o consumo en local).");
         }
 
+        java.math.BigDecimal effectiveDefaultFee = request.defaultDeliveryFee() != null
+                ? request.defaultDeliveryFee()
+                : java.math.BigDecimal.ZERO;
+        if (request.maxDeliveryFee() != null && request.maxDeliveryFee().compareTo(effectiveDefaultFee) < 0) {
+            throw new BadRequestException(
+                    "La tarifa máxima de envío no puede ser menor a la tarifa base de envío.");
+        }
+
         Tenant tenant = tenantMapper.toEntity(request, subscription, owner);
+        if (tenantFiscalService != null) {
+            tenantFiscalService.applyFiscalData(
+                    tenant,
+                    request.ruc(),
+                    request.businessName(),
+                    request.fiscalAddress(),
+                    request.allowInvoice()
+            );
+        }
         Tenant savedTenant = tenantRepository.save(tenant);
 
         // Crear automáticamente el TenantMember con rol OWNER

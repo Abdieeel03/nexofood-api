@@ -1,6 +1,8 @@
 package lat.nexofood.api.modules.subscription.application.service.subscription;
 
+import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.subscription.domain.Subscription;
+import lat.nexofood.api.modules.subscription.domain.SubscriptionPlan;
 import lat.nexofood.api.modules.subscription.web.dto.request.SubscriptionCheckoutRequest;
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionCheckoutResponse;
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionPaymentConfigResponse;
@@ -13,6 +15,8 @@ import java.util.UUID;
 public interface SubscriptionBillingService {
 
     SubscriptionPaymentConfigResponse getPaymentConfig();
+
+    SubscriptionResponse startTrialWithCard(User user, SubscriptionPlan plan, String cardTokenId, String payerEmail);
 
     SubscriptionCheckoutResponse startCheckout(SubscriptionCheckoutRequest request);
 

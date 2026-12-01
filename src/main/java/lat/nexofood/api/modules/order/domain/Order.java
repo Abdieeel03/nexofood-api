@@ -78,18 +78,62 @@ public class Order extends BaseEntity {
     @Column(name = "order_number", length = 20, nullable = false)
     private String orderNumber;
 
+    @Enumerated(EnumType.STRING)
+    @Column(name = "billing_type", length = 20)
+    private BillingType billingType;
+
+    @Column(name = "dni", length = 20)
+    private String dni;
+
+    @Column(name = "customer_billing_name", length = 255)
+    private String customerBillingName;
+
     @Column(name = "ruc", length = 20)
     private String ruc;
+
+    @Column(name = "business_name", length = 255)
+    private String businessName;
+
+    @Column(name = "fiscal_address", length = 255)
+    private String fiscalAddress;
+
+    @Column(name = "receipt_series", length = 4)
+    private String receiptSeries;
+
+    @Column(name = "receipt_correlative")
+    private Integer receiptCorrelative;
+
+    @Column(name = "receipt_number", length = 20)
+    private String receiptNumber;
+
+    @Column(name = "receipt_issued_at")
+    private OffsetDateTime receiptIssuedAt;
+
+    @Column(name = "issuer_ruc", length = 20)
+    private String issuerRuc;
+
+    @Column(name = "issuer_business_name", length = 255)
+    private String issuerBusinessName;
+
+    @Column(name = "issuer_fiscal_address", length = 255)
+    private String issuerFiscalAddress;
 
     @Enumerated(EnumType.STRING)
     @Column(name = "delivery_type", nullable = false, length = 50)
     @Builder.Default
     private DeliveryType deliveryType = DeliveryType.DELIVERY;
 
+    @Column(name = "table_number", length = 30)
+    private String tableNumber;
+
     @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false, length = 50)
     @Builder.Default
     private OrderStatus status = OrderStatus.PENDIENTE;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "delivery_status", length = 40)
+    private DeliveryStatus deliveryStatus;
 
     @Column(name = "delivery_address", columnDefinition = "TEXT")
     private String deliveryAddress;
@@ -134,6 +178,9 @@ public class Order extends BaseEntity {
     @Column(name = "estimated_arrival_at")
     private OffsetDateTime estimatedArrivalAt;
 
+    @Column(name = "arrived_at_store_at")
+    private OffsetDateTime arrivedAtStoreAt;
+
     @Column(name = "dispatched_at")
     private OffsetDateTime dispatchedAt;
 
@@ -142,12 +189,25 @@ public class Order extends BaseEntity {
 
     @PrePersist
     @PreUpdate
-    private void syncCustomerId() {
+    private void syncDerivedFields() {
         if (this.customerId == null && this.customer != null) {
             if (this.customer.getUser() != null && this.customer.getUser().getId() != null) {
                 this.customerId = this.customer.getUser().getId();
             } else if (this.customer.getId() != null) {
                 this.customerId = this.customer.getId().getUserId();
+            }
+        }
+        if (this.deliveryType == DeliveryType.TAKEAWAY || this.deliveryType == DeliveryType.DINE_IN) {
+            this.deliveryStatus = DeliveryStatus.NO_REPARTO;
+        } else if (this.deliveryType == DeliveryType.DELIVERY && this.deliveryStatus == null) {
+            if (this.status == OrderStatus.ENTREGADO) {
+                this.deliveryStatus = DeliveryStatus.ENTREGADO;
+            } else if (this.status == OrderStatus.EN_CAMINO) {
+                this.deliveryStatus = DeliveryStatus.EN_CAMINO;
+            } else if (this.status == OrderStatus.LISTO_PARA_ENTREGA) {
+                this.deliveryStatus = DeliveryStatus.ESPERANDO_REPARTIDOR;
+            } else {
+                this.deliveryStatus = DeliveryStatus.PENDIENTE_ASIGNACION;
             }
         }
     }

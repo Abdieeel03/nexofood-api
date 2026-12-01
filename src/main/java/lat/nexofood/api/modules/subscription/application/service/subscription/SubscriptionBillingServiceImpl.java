@@ -1,10 +1,12 @@
 package lat.nexofood.api.modules.subscription.application.service.subscription;
 
+import lat.nexofood.api.common.config.TenantConnectionPreparer;
 import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.common.exception.PaymentGatewayException;
 import lat.nexofood.api.common.exception.ResourceConflictException;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.security.CurrentUserProvider;
+import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductRepository;
 import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.payment.infrastructure.mercadopago.FrontendProperties;
 import lat.nexofood.api.modules.payment.infrastructure.mercadopago.MercadoPagoClient;
@@ -30,8 +32,8 @@ import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionPaymen
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionPaymentResponse;
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionResponse;
 import lat.nexofood.api.modules.subscription.web.mapper.SubscriptionMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -44,7 +46,6 @@ import java.util.UUID;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class SubscriptionBillingServiceImpl implements SubscriptionBillingService {
 
     private final SubscriptionRepository subscriptionRepository;
@@ -57,6 +58,65 @@ public class SubscriptionBillingServiceImpl implements SubscriptionBillingServic
     private final FrontendProperties frontendProperties;
     private final PaymentMapper paymentMapper;
     private final SubscriptionMapper subscriptionMapper;
+    private final ProductRepository productRepository;
+    private final TenantConnectionPreparer tenantConnectionPreparer;
+
+    @Autowired
+    public SubscriptionBillingServiceImpl(
+            SubscriptionRepository subscriptionRepository,
+            SubscriptionPlanRepository planRepository,
+            SubscriptionPaymentRepository subscriptionPaymentRepository,
+            TenantRepository tenantRepository,
+            CurrentUserProvider currentUserProvider,
+            MercadoPagoClient mercadoPagoClient,
+            MercadoPagoProperties properties,
+            FrontendProperties frontendProperties,
+            PaymentMapper paymentMapper,
+            SubscriptionMapper subscriptionMapper,
+            @Autowired(required = false) ProductRepository productRepository,
+            @Autowired(required = false) TenantConnectionPreparer tenantConnectionPreparer
+    ) {
+        this.subscriptionRepository = subscriptionRepository;
+        this.planRepository = planRepository;
+        this.subscriptionPaymentRepository = subscriptionPaymentRepository;
+        this.tenantRepository = tenantRepository;
+        this.currentUserProvider = currentUserProvider;
+        this.mercadoPagoClient = mercadoPagoClient;
+        this.properties = properties;
+        this.frontendProperties = frontendProperties;
+        this.paymentMapper = paymentMapper;
+        this.subscriptionMapper = subscriptionMapper;
+        this.productRepository = productRepository;
+        this.tenantConnectionPreparer = tenantConnectionPreparer;
+    }
+
+    public SubscriptionBillingServiceImpl(
+            SubscriptionRepository subscriptionRepository,
+            SubscriptionPlanRepository planRepository,
+            SubscriptionPaymentRepository subscriptionPaymentRepository,
+            TenantRepository tenantRepository,
+            CurrentUserProvider currentUserProvider,
+            MercadoPagoClient mercadoPagoClient,
+            MercadoPagoProperties properties,
+            FrontendProperties frontendProperties,
+            PaymentMapper paymentMapper,
+            SubscriptionMapper subscriptionMapper
+    ) {
+        this(
+                subscriptionRepository,
+                planRepository,
+                subscriptionPaymentRepository,
+                tenantRepository,
+                currentUserProvider,
+                mercadoPagoClient,
+                properties,
+                frontendProperties,
+                paymentMapper,
+                subscriptionMapper,
+                null,
+                null
+        );
+    }
 
     @Override
     public SubscriptionPaymentConfigResponse getPaymentConfig() {
@@ -71,6 +131,83 @@ public class SubscriptionBillingServiceImpl implements SubscriptionBillingServic
                 .currency(currency)
                 .cardPaymentsEnabled(publicKey != null)
                 .build();
+    }
+
+    @Override
+    @Transactional
+    public SubscriptionResponse startTrialWithCard(User user, SubscriptionPlan plan, String cardTokenId, String payerEmail) {
+        OffsetDateTime now = OffsetDateTime.now();
+        int trialDays = plan.getTrialDays() != null ? plan.getTrialDays() : 0;
+        OffsetDateTime trialEndDate = now.plusDays(trialDays);
+
+        Subscription subscription = subscriptionRepository
+                .findFirstByUserIdAndStatusInOrderByCreatedAtDesc(user.getId(), List.of(SubscriptionStatus.PENDING))
+                .orElseGet(() -> Subscription.builder()
+                        .user(user)
+                        .plan(plan)
+                        .status(SubscriptionStatus.PENDING)
+                        .startDate(now)
+                        .endDate(trialEndDate)
+                        .cancelAtPeriodEnd(false)
+                        .trialUsed(false)
+                        .build());
+
+        subscription.setPlan(plan);
+        subscription.setStartDate(now);
+        subscription.setEndDate(trialEndDate);
+        subscription.setCancelAtPeriodEnd(false);
+        subscription = subscriptionRepository.save(subscription);
+
+        cancelPreviousPreapprovalIfNeeded(subscription, false);
+
+        int cycleDays = resolveCycleDays(plan);
+        FrequencyConfig frequencyConfig = resolveFrequency(cycleDays);
+        String currency = resolveCurrency();
+        String resolvedEmail = resolvePayerEmail(payerEmail, user);
+
+        MpPreapprovalRequest mpRequest = MpPreapprovalRequest.builder()
+                .reason("NexoFood - " + plan.getName() + " (Prueba gratuita)")
+                .externalReference(subscription.getId().toString())
+                .payerEmail(resolvedEmail)
+                .cardTokenId(cardTokenId)
+                .backUrl(frontendProperties.buildSubscriptionResultUrl(subscription.getId().toString()))
+                .status("authorized")
+                .autoRecurring(MpAutoRecurring.builder()
+                        .frequency(frequencyConfig.frequency())
+                        .frequencyType(frequencyConfig.frequencyType())
+                        .transactionAmount(plan.getPrice())
+                        .currencyId(currency)
+                        .startDate(trialEndDate.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME))
+                        .build())
+                .build();
+
+        MpPreapprovalResponse mpResponse = mercadoPagoClient.createPreapproval(mpRequest);
+        if (mpResponse == null || mpResponse.id() == null || mpResponse.id().isBlank()) {
+            throw new PaymentGatewayException("Mercado Pago no devolvió un identificador válido para la suscripción de prueba");
+        }
+
+        String normalizedMpStatus = (mpResponse.status() != null && !mpResponse.status().isBlank())
+                ? mpResponse.status().trim().toLowerCase(Locale.ROOT)
+                : "pending";
+
+        if (!"authorized".equals(normalizedMpStatus)) {
+            throw new PaymentGatewayException(
+                    "No se pudo autorizar la tarjeta para iniciar el período de prueba (estado: " + normalizedMpStatus + ")"
+            );
+        }
+
+        subscription.setStatus(SubscriptionStatus.TRIAL);
+        subscription.setTrialUsed(true);
+        subscription.setStartDate(now);
+        subscription.setEndDate(trialEndDate);
+        subscription.setCancelAtPeriodEnd(false);
+        subscription.setMpPreapprovalId(mpResponse.id());
+        subscription.setMpPreapprovalStatus(normalizedMpStatus);
+
+        Subscription saved = subscriptionRepository.save(subscription);
+        log.info("Suscripción TRIAL iniciada con tarjeta {} (preapprovalId={}, fin del trial={}) para usuario {}",
+                saved.getId(), saved.getMpPreapprovalId(), saved.getEndDate(), user.getId());
+        return subscriptionMapper.toResponse(saved);
     }
 
     @Override
@@ -99,45 +236,24 @@ public class SubscriptionBillingServiceImpl implements SubscriptionBillingServic
 
         Subscription subscription = resolveOrCreateSubscriptionForCheckout(user, plan);
 
-        // Si tenía un preapproval anterior en estado pending, intentamos cancelarlo antes de generar uno nuevo
-        if (subscription.getMpPreapprovalId() != null
-                && !subscription.getMpPreapprovalId().isBlank()
-                && "pending".equalsIgnoreCase(subscription.getMpPreapprovalStatus())) {
-            try {
-                mercadoPagoClient.updatePreapprovalStatus(subscription.getMpPreapprovalId(), "cancelled");
-            } catch (Exception ex) {
-                log.debug("No se pudo cancelar preapproval previo {}: {}", subscription.getMpPreapprovalId(), ex.getMessage());
-            }
-        }
+        // Si tenía un preapproval anterior (pending o authorized por cambio de plan), intentamos cancelarlo antes de generar uno nuevo
+        cancelPreviousPreapprovalIfNeeded(subscription, true);
 
-        int cycleDays = plan.getBillingCycleDays() != null && plan.getBillingCycleDays() > 0
-                ? plan.getBillingCycleDays()
-                : 30;
+        int cycleDays = resolveCycleDays(plan);
+        FrequencyConfig frequencyConfig = resolveFrequency(cycleDays);
 
-        int frequency;
-        String frequencyType;
-        if (cycleDays % 30 == 0) {
-            frequency = cycleDays / 30;
-            frequencyType = "months";
-        } else {
-            frequency = cycleDays;
-            frequencyType = "days";
-        }
-
-        // Si el usuario está en TRIAL vigente, diferimos el primer cobro hasta el fin del TRIAL (P3)
+        // Si el usuario está en TRIAL o ACTIVE vigente (ej. cambio de plan), diferimos el próximo cobro hasta el fin del período actual
         String startDateIso = null;
         OffsetDateTime now = OffsetDateTime.now();
-        if (subscription.getStatus() == SubscriptionStatus.TRIAL
+        if ((subscription.getStatus() == SubscriptionStatus.TRIAL
+                || subscription.getStatus() == SubscriptionStatus.ACTIVE)
                 && subscription.getEndDate() != null
                 && subscription.getEndDate().isAfter(now)) {
             startDateIso = subscription.getEndDate().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
         }
 
-        String currency = properties.getCurrency() != null && !properties.getCurrency().isBlank()
-                ? properties.getCurrency().trim()
-                : "PEN";
-
-        String payerEmail = resolvePayerEmail(request, user);
+        String currency = resolveCurrency();
+        String payerEmail = resolvePayerEmail(request.payerEmail(), user);
 
         boolean isDirectCardCheckout = request.cardTokenId() != null && !request.cardTokenId().isBlank();
         String normalizedCardTokenId = isDirectCardCheckout ? request.cardTokenId().trim() : null;
@@ -151,8 +267,8 @@ public class SubscriptionBillingServiceImpl implements SubscriptionBillingServic
                 .backUrl(frontendProperties.buildSubscriptionResultUrl(subscription.getId().toString()))
                 .status(requestedMpStatus)
                 .autoRecurring(MpAutoRecurring.builder()
-                        .frequency(frequency)
-                        .frequencyType(frequencyType)
+                        .frequency(frequencyConfig.frequency())
+                        .frequencyType(frequencyConfig.frequencyType())
                         .transactionAmount(plan.getPrice())
                         .currencyId(currency)
                         .startDate(startDateIso)
@@ -260,8 +376,9 @@ public class SubscriptionBillingServiceImpl implements SubscriptionBillingServic
                 }
             }
             case "cancelled", "canceled" -> {
-                // Si tiene período pagado vigente, mantenemos acceso abierto hasta endDate (cancel-at-period-end)
-                if (subscription.getStatus() == SubscriptionStatus.ACTIVE
+                // Si tiene período vigente (TRIAL o ACTIVE), mantenemos acceso abierto hasta endDate (cancel-at-period-end)
+                if ((subscription.getStatus() == SubscriptionStatus.ACTIVE
+                        || subscription.getStatus() == SubscriptionStatus.TRIAL)
                         && subscription.getEndDate() != null
                         && subscription.getEndDate().isAfter(now)) {
                     subscription.setCancelAtPeriodEnd(true);
@@ -412,20 +529,66 @@ public class SubscriptionBillingServiceImpl implements SubscriptionBillingServic
         return subscriptionMapper.toResponse(subscription);
     }
 
-    private String resolvePayerEmail(SubscriptionCheckoutRequest request, User user) {
+    private void cancelPreviousPreapprovalIfNeeded(Subscription subscription, boolean includeAuthorized) {
+        if (subscription.getMpPreapprovalId() == null || subscription.getMpPreapprovalId().isBlank()) {
+            return;
+        }
+        String prevStatus = subscription.getMpPreapprovalStatus();
+        boolean shouldCancel = "pending".equalsIgnoreCase(prevStatus)
+                || (includeAuthorized && "authorized".equalsIgnoreCase(prevStatus));
+        if (!shouldCancel) {
+            return;
+        }
+        try {
+            mercadoPagoClient.updatePreapprovalStatus(subscription.getMpPreapprovalId(), "cancelled");
+        } catch (Exception ex) {
+            log.debug("No se pudo cancelar preapproval previo {}: {}", subscription.getMpPreapprovalId(), ex.getMessage());
+        }
+    }
+
+    private int resolveCycleDays(SubscriptionPlan plan) {
+        return plan.getBillingCycleDays() != null && plan.getBillingCycleDays() > 0
+                ? plan.getBillingCycleDays()
+                : 30;
+    }
+
+    private FrequencyConfig resolveFrequency(int cycleDays) {
+        if (cycleDays % 30 == 0) {
+            return new FrequencyConfig(cycleDays / 30, "months");
+        }
+        return new FrequencyConfig(cycleDays, "days");
+    }
+
+    private String resolveCurrency() {
+        return properties.getCurrency() != null && !properties.getCurrency().isBlank()
+                ? properties.getCurrency().trim()
+                : "PEN";
+    }
+
+    private record FrequencyConfig(int frequency, String frequencyType) {}
+
+    private String resolvePayerEmail(String requestedEmail, User user) {
         if (properties.getTestPayerEmail() != null && !properties.getTestPayerEmail().isBlank()) {
             return properties.getTestPayerEmail().trim();
         }
-        if (request.payerEmail() != null && !request.payerEmail().isBlank()) {
-            return request.payerEmail().trim();
+        if (requestedEmail != null && !requestedEmail.isBlank()) {
+            return requestedEmail.trim();
         }
         return user.getEmail();
     }
 
     private void applyAuthorizedActivation(Subscription subscription, OffsetDateTime now, int cycleDays) {
         SubscriptionStatus previousStatus = subscription.getStatus();
-        boolean keepExistingEndDate = (previousStatus == SubscriptionStatus.TRIAL
-                || previousStatus == SubscriptionStatus.ACTIVE)
+        // Si está en TRIAL vigente, la autorización de tarjeta mantiene TRIAL hasta el primer cobro real en endDate
+        if (previousStatus == SubscriptionStatus.TRIAL
+                && subscription.getEndDate() != null
+                && subscription.getEndDate().isAfter(now)) {
+            subscription.setStatus(SubscriptionStatus.TRIAL);
+            subscription.setCancelAtPeriodEnd(false);
+            return;
+        }
+
+        boolean keepExistingEndDate = previousStatus == SubscriptionStatus.ACTIVE
                 && subscription.getEndDate() != null
                 && subscription.getEndDate().isAfter(now);
 
@@ -437,18 +600,39 @@ public class SubscriptionBillingServiceImpl implements SubscriptionBillingServic
         }
     }
 
+    private void validatePlanDowngrade(Tenant tenant, SubscriptionPlan targetPlan) {
+        if (tenant == null || targetPlan == null || targetPlan.getMaxProducts() == null || productRepository == null) {
+            return;
+        }
+        if (tenantConnectionPreparer != null) {
+            tenantConnectionPreparer.setTenantContext(tenant.getId());
+        }
+        long currentProducts = productRepository.countByTenantId(tenant.getId());
+        if (currentProducts > targetPlan.getMaxProducts()) {
+            throw new ResourceConflictException(
+                    "No puedes cambiar al plan '" + targetPlan.getName() + "' porque tu restaurante tiene "
+                            + currentProducts + " productos y este plan permite un máximo de "
+                            + targetPlan.getMaxProducts() + ". Reduce tu catálogo antes de cambiar de plan."
+            );
+        }
+    }
+
     private Subscription resolveOrCreateSubscriptionForCheckout(User user, SubscriptionPlan plan) {
         // 1. Si el usuario ya tiene un restaurante (relación 1:1 tenants.subscription_id), reutilizamos esa suscripción
         Optional<Tenant> existingTenantOpt = tenantRepository.findByOwnerId(user.getId());
         if (existingTenantOpt.isPresent() && existingTenantOpt.get().getSubscription() != null) {
-            Subscription tenantSub = existingTenantOpt.get().getSubscription();
+            Tenant existingTenant = existingTenantOpt.get();
+            Subscription tenantSub = existingTenant.getSubscription();
+            boolean isSamePlan = tenantSub.getPlan() != null && tenantSub.getPlan().getId().equals(plan.getId());
             if (tenantSub.getStatus() == SubscriptionStatus.ACTIVE
                     && !Boolean.TRUE.equals(tenantSub.getCancelAtPeriodEnd())
                     && "authorized".equalsIgnoreCase(tenantSub.getMpPreapprovalStatus())
                     && tenantSub.getEndDate() != null
-                    && tenantSub.getEndDate().isAfter(OffsetDateTime.now())) {
-                throw new ResourceConflictException("Ya cuentas con una suscripción activa y autorizada");
+                    && tenantSub.getEndDate().isAfter(OffsetDateTime.now())
+                    && isSamePlan) {
+                throw new ResourceConflictException("Ya cuentas con una suscripción activa y autorizada para este plan");
             }
+            validatePlanDowngrade(existingTenant, plan);
             tenantSub.setPlan(plan);
             return subscriptionRepository.save(tenantSub);
         }
@@ -457,12 +641,14 @@ public class SubscriptionBillingServiceImpl implements SubscriptionBillingServic
         Optional<Subscription> latestSubOpt = subscriptionRepository.findFirstByUserIdOrderByCreatedAtDesc(user.getId());
         if (latestSubOpt.isPresent()) {
             Subscription latest = latestSubOpt.get();
+            boolean isSamePlan = latest.getPlan() != null && latest.getPlan().getId().equals(plan.getId());
             if (latest.getStatus() == SubscriptionStatus.ACTIVE
                     && !Boolean.TRUE.equals(latest.getCancelAtPeriodEnd())
                     && "authorized".equalsIgnoreCase(latest.getMpPreapprovalStatus())
                     && latest.getEndDate() != null
-                    && latest.getEndDate().isAfter(OffsetDateTime.now())) {
-                throw new ResourceConflictException("Ya cuentas con una suscripción activa y autorizada");
+                    && latest.getEndDate().isAfter(OffsetDateTime.now())
+                    && isSamePlan) {
+                throw new ResourceConflictException("Ya cuentas con una suscripción activa y autorizada para este plan");
             }
             latest.setPlan(plan);
             if (latest.getStatus() != SubscriptionStatus.TRIAL && latest.getStatus() != SubscriptionStatus.ACTIVE) {

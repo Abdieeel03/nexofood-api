@@ -129,6 +129,8 @@ CREATE TABLE subscription_plans (
     name               VARCHAR(100)   NOT NULL,
     price              NUMERIC(10, 2) NOT NULL,
     billing_cycle_days INTEGER        NOT NULL DEFAULT 30,
+    trial_days         INTEGER        NOT NULL DEFAULT 0
+        CONSTRAINT chk_subscription_plans_trial_days CHECK (trial_days >= 0),
     max_products       INTEGER,
     is_active          BOOLEAN        NOT NULL DEFAULT TRUE,
     created_at         TIMESTAMPTZ    NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -152,6 +154,7 @@ CREATE TABLE subscriptions (
     mp_preapproval_id     VARCHAR(100),
     mp_preapproval_status VARCHAR(50),
     cancel_at_period_end  BOOLEAN     NOT NULL DEFAULT FALSE,
+    trial_used            BOOLEAN     NOT NULL DEFAULT FALSE,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -201,13 +204,20 @@ CREATE TABLE tenants (
     name                 VARCHAR(150)          NOT NULL,
     slug                 VARCHAR(100)          NOT NULL UNIQUE,
     ruc                  VARCHAR(20),
+    business_name        VARCHAR(255),
+    fiscal_address       VARCHAR(255),
+    ruc_status           VARCHAR(30),
+    ruc_condition        VARCHAR(30),
+    allow_invoice        BOOLEAN               NOT NULL DEFAULT TRUE,
     logo_url             TEXT,
     banner_url           TEXT,
     phone                VARCHAR(20),
     address              TEXT,
     location             geometry(Point, 4326),
-    delivery_radius_km   NUMERIC(5, 2)         DEFAULT 5.00,
-    default_delivery_fee NUMERIC(10, 2)        DEFAULT 0.00,
+    delivery_radius_km         NUMERIC(5, 2)         DEFAULT 5.00,
+    default_delivery_fee       NUMERIC(10, 2)        DEFAULT 0.00,
+    free_delivery_min_subtotal NUMERIC(10, 2),
+    max_delivery_fee           NUMERIC(10, 2),
     mp_access_token_enc  BYTEA,
     mp_public_key_enc    BYTEA,
     mp_refresh_token_enc BYTEA,
@@ -224,7 +234,11 @@ CREATE TABLE tenants (
     created_at           TIMESTAMPTZ           NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at           TIMESTAMPTZ           NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT chk_tenants_at_least_one_modality
-        CHECK (delivery_enabled OR takeaway_enabled OR dine_in_enabled)
+        CHECK (delivery_enabled OR takeaway_enabled OR dine_in_enabled),
+    CONSTRAINT chk_tenants_free_delivery_min_subtotal
+        CHECK (free_delivery_min_subtotal IS NULL OR free_delivery_min_subtotal > 0),
+    CONSTRAINT chk_tenants_max_delivery_fee
+        CHECK (max_delivery_fee IS NULL OR max_delivery_fee >= 0)
 );
 
 CREATE INDEX idx_tenants_slug            ON tenants(slug);
@@ -243,7 +257,7 @@ CREATE TABLE tenant_members (
     tenant_id  UUID        NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     user_id    UUID        NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     role       VARCHAR(50) NOT NULL
-        CONSTRAINT chk_tenant_members_role CHECK (role IN ('OWNER', 'ADMIN', 'COCINERO', 'REPARTIDOR')),
+        CONSTRAINT chk_tenant_members_role CHECK (role IN ('OWNER', 'ADMIN', 'COCINERO', 'REPARTIDOR', 'MESERO')),
     is_active  BOOLEAN     NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -270,7 +284,7 @@ CREATE TABLE tenant_invitations (
     inviter_user_id UUID         REFERENCES users(id) ON DELETE SET NULL,
     invited_email   VARCHAR(255) NOT NULL,
     role            VARCHAR(50)  NOT NULL
-        CONSTRAINT chk_tenant_invitations_role CHECK (role IN ('OWNER', 'ADMIN', 'COCINERO', 'REPARTIDOR')),
+        CONSTRAINT chk_tenant_invitations_role CHECK (role IN ('OWNER', 'ADMIN', 'COCINERO', 'REPARTIDOR', 'MESERO')),
     status          VARCHAR(30)  NOT NULL DEFAULT 'PENDING'
         CONSTRAINT chk_tenant_invitations_status CHECK (status IN ('PENDING', 'ACCEPTED', 'REJECTED')),
     responded_at    TIMESTAMPTZ,
@@ -594,9 +608,23 @@ CREATE TABLE orders (
     delivery_staff_id UUID                  REFERENCES users(id) ON DELETE SET NULL,
     address_id        UUID                  REFERENCES customer_addresses(id) ON DELETE SET NULL,
     order_number      VARCHAR(20)           NOT NULL,
-    ruc               VARCHAR(20),
-    delivery_type     VARCHAR(50)           NOT NULL DEFAULT 'DELIVERY'
+    billing_type      VARCHAR(20)
+        CONSTRAINT chk_orders_billing_type CHECK (billing_type IN ('BOLETA', 'FACTURA')),
+    dni                   VARCHAR(20),
+    customer_billing_name VARCHAR(255),
+    ruc                   VARCHAR(20),
+    business_name         VARCHAR(255),
+    fiscal_address        VARCHAR(255),
+    receipt_series        VARCHAR(4),
+    receipt_correlative   INTEGER,
+    receipt_number        VARCHAR(20),
+    receipt_issued_at     TIMESTAMPTZ,
+    issuer_ruc            VARCHAR(20),
+    issuer_business_name  VARCHAR(255),
+    issuer_fiscal_address VARCHAR(255),
+    delivery_type         VARCHAR(50)           NOT NULL DEFAULT 'DELIVERY'
         CONSTRAINT chk_orders_delivery_type CHECK (delivery_type IN ('DELIVERY', 'TAKEAWAY', 'DINE_IN')),
+    table_number          VARCHAR(30),
     status            VARCHAR(50)           NOT NULL DEFAULT 'PENDIENTE'
         CONSTRAINT chk_orders_status CHECK (status IN ('PENDIENTE', 'EN_PREPARACION', 'LISTO_PARA_ENTREGA', 'EN_CAMINO', 'ENTREGADO', 'CANCELADO')),
     delivery_address  TEXT,
@@ -619,6 +647,7 @@ CREATE INDEX idx_orders_delivery_staff_id  ON orders(delivery_staff_id);
 CREATE INDEX idx_orders_address_id         ON orders(address_id);
 CREATE INDEX idx_orders_tenant_status      ON orders(tenant_id, status);
 CREATE INDEX idx_orders_tenant_status_created_at ON orders(tenant_id, status, created_at);
+CREATE UNIQUE INDEX uk_orders_tenant_receipt_number ON orders(tenant_id, receipt_number) WHERE receipt_number IS NOT NULL;
 CREATE INDEX idx_orders_delivery_location  ON orders USING GIST(delivery_location);
 
 CREATE TRIGGER trg_orders_updated_at
@@ -827,6 +856,42 @@ CREATE POLICY tenant_isolation ON tenant_expenses
     USING (tenant_id::TEXT = (SELECT current_setting('app.current_tenant_id', true)));
 
 -- ==============================================================================
+-- 12.1 BILLING: CACHÉ DE CONSULTAS RUC/DNI Y CORRELATIVOS POR RESTAURANTE
+-- ==============================================================================
+
+CREATE TABLE document_lookup_cache (
+    document_type   VARCHAR(10)  NOT NULL,
+    document_number VARCHAR(15)  NOT NULL,
+    full_name       VARCHAR(255) NOT NULL,
+    fiscal_address  VARCHAR(255),
+    status          VARCHAR(30),
+    condition       VARCHAR(30),
+    expires_at      TIMESTAMPTZ  NOT NULL,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (document_type, document_number)
+);
+
+CREATE TABLE tenant_receipt_counters (
+    tenant_id        UUID        NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    billing_type     VARCHAR(20) NOT NULL
+        CONSTRAINT chk_receipt_counter_billing_type CHECK (billing_type IN ('BOLETA', 'FACTURA')),
+    series           VARCHAR(4)  NOT NULL,
+    last_correlative INTEGER     NOT NULL DEFAULT 0,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, billing_type)
+);
+
+CREATE TRIGGER trg_tenant_receipt_counters_updated_at
+BEFORE UPDATE ON tenant_receipt_counters
+FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+ALTER TABLE tenant_receipt_counters ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON tenant_receipt_counters
+    USING (tenant_id::TEXT = current_setting('app.current_tenant_id', true));
+
+-- ==============================================================================
 -- 13. SECURITY HARDENING & FORCE ROW LEVEL SECURITY (FASE 9)
 -- ==============================================================================
 
@@ -844,6 +909,7 @@ ALTER TABLE orders              FORCE ROW LEVEL SECURITY;
 ALTER TABLE order_items         FORCE ROW LEVEL SECURITY;
 ALTER TABLE payments            FORCE ROW LEVEL SECURITY;
 ALTER TABLE tenant_expenses     FORCE ROW LEVEL SECURITY;
+ALTER TABLE tenant_receipt_counters FORCE ROW LEVEL SECURITY;
 
 -- Rol de aplicación sin privilegios de superusuario ni evasión de RLS (NOBYPASSRLS)
 DO $$

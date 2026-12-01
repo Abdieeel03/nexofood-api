@@ -1,18 +1,27 @@
 package lat.nexofood.api.modules.subscription.application.service;
 
+import lat.nexofood.api.common.exception.BadRequestException;
 import lat.nexofood.api.common.exception.ResourceConflictException;
 import lat.nexofood.api.common.security.CurrentUserProvider;
 import lat.nexofood.api.modules.identity.domain.User;
+import lat.nexofood.api.modules.payment.infrastructure.mercadopago.FrontendProperties;
+import lat.nexofood.api.modules.payment.infrastructure.mercadopago.MercadoPagoClient;
+import lat.nexofood.api.modules.payment.infrastructure.mercadopago.MercadoPagoProperties;
+import lat.nexofood.api.modules.payment.infrastructure.mercadopago.dto.MpPreapprovalResponse;
+import lat.nexofood.api.modules.payment.web.mapper.PaymentMapper;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import lat.nexofood.api.modules.subscription.application.scheduler.SubscriptionExpirationScheduler;
 import lat.nexofood.api.modules.subscription.application.service.guard.SubscriptionGuard;
+import lat.nexofood.api.modules.subscription.application.service.subscription.SubscriptionBillingServiceImpl;
 import lat.nexofood.api.modules.subscription.application.service.subscription.SubscriptionServiceImpl;
 import lat.nexofood.api.modules.subscription.domain.Subscription;
 import lat.nexofood.api.modules.subscription.domain.SubscriptionPlan;
 import lat.nexofood.api.modules.subscription.domain.SubscriptionStatus;
+import lat.nexofood.api.modules.subscription.infrastructure.repository.SubscriptionPaymentRepository;
 import lat.nexofood.api.modules.subscription.infrastructure.repository.SubscriptionPlanRepository;
 import lat.nexofood.api.modules.subscription.infrastructure.repository.SubscriptionRepository;
+import lat.nexofood.api.modules.subscription.web.dto.request.SubscriptionCreateRequest;
 import lat.nexofood.api.modules.subscription.web.dto.response.SubscriptionResponse;
 import lat.nexofood.api.modules.subscription.web.mapper.SubscriptionMapper;
 import lat.nexofood.api.modules.subscription.web.mapper.SubscriptionPlanMapper;
@@ -47,11 +56,18 @@ class SubscriptionTrialExpirationTest {
     private SubscriptionRepository subscriptionRepository;
 
     @Mock
+    private SubscriptionPaymentRepository subscriptionPaymentRepository;
+
+    @Mock
     private TenantRepository tenantRepository;
 
     @Mock
     private CurrentUserProvider currentUserProvider;
 
+    @Mock
+    private MercadoPagoClient mercadoPagoClient;
+
+    private SubscriptionBillingServiceImpl billingService;
     private SubscriptionServiceImpl subscriptionService;
     private SubscriptionGuard subscriptionGuard;
     private SubscriptionExpirationScheduler expirationScheduler;
@@ -60,19 +76,32 @@ class SubscriptionTrialExpirationTest {
     void setUp() {
         SubscriptionPlanMapper planMapper = new SubscriptionPlanMapper();
         SubscriptionMapper subscriptionMapper = new SubscriptionMapper(planMapper);
+        billingService = new SubscriptionBillingServiceImpl(
+                subscriptionRepository,
+                planRepository,
+                subscriptionPaymentRepository,
+                tenantRepository,
+                currentUserProvider,
+                mercadoPagoClient,
+                MercadoPagoProperties.builder().currency("PEN").build(),
+                new FrontendProperties(),
+                new PaymentMapper(),
+                subscriptionMapper
+        );
         subscriptionService = new SubscriptionServiceImpl(
                 subscriptionRepository,
                 planRepository,
                 tenantRepository,
                 currentUserProvider,
-                subscriptionMapper
+                subscriptionMapper,
+                billingService
         );
         subscriptionGuard = new SubscriptionGuard(tenantRepository);
         expirationScheduler = new SubscriptionExpirationScheduler(subscriptionRepository, tenantRepository);
     }
 
     @Test
-    @DisplayName("startTrial: fija endDate exactamente según los días de trial del plan (billingCycleDays)")
+    @DisplayName("startTrial: fija endDate según trialDays del plan (no billingCycleDays) y requiere tarjeta autorizada")
     void startTrialSetsExactTrialDurationDays() {
         UUID userId = UUID.randomUUID();
         UUID planId = UUID.randomUUID();
@@ -81,23 +110,37 @@ class SubscriptionTrialExpirationTest {
         User user = User.builder().id(userId).email("owner@nexofood.lat").build();
         SubscriptionPlan plan = SubscriptionPlan.builder()
                 .id(planId)
-                .name("Plan Trial 14 días")
-                .price(new BigDecimal("49.00"))
-                .billingCycleDays(trialDays)
+                .name("Plan Anual con Trial")
+                .price(new BigDecimal("490.00"))
+                .billingCycleDays(365)
+                .trialDays(trialDays)
                 .maxProducts(50)
                 .isActive(true)
                 .build();
 
         when(currentUserProvider.getCurrentUser()).thenReturn(user);
         when(subscriptionRepository.existsByUserIdAndStatusIn(eq(userId), any())).thenReturn(false);
+        when(subscriptionRepository.existsByUserIdAndTrialUsedTrue(userId)).thenReturn(false);
+        when(subscriptionRepository.findFirstByUserIdAndStatusInOrderByCreatedAtDesc(eq(userId), any()))
+                .thenReturn(Optional.empty());
         when(planRepository.findById(planId)).thenReturn(Optional.of(plan));
+        when(mercadoPagoClient.createPreapproval(any())).thenReturn(
+                MpPreapprovalResponse.builder().id("preapp-trial-1").status("authorized").build()
+        );
         when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> {
             Subscription saved = inv.getArgument(0);
-            saved.setId(UUID.randomUUID());
+            if (saved.getId() == null) {
+                saved.setId(UUID.randomUUID());
+            }
             return saved;
         });
 
-        SubscriptionResponse response = subscriptionService.startTrial(planId);
+        SubscriptionResponse response = subscriptionService.startTrial(
+                SubscriptionCreateRequest.builder()
+                        .planId(planId)
+                        .cardTokenId("tok_trial_123")
+                        .build()
+        );
 
         assertEquals(SubscriptionStatus.TRIAL, response.status());
         assertNotNull(response.startDate());
@@ -107,33 +150,61 @@ class SubscriptionTrialExpirationTest {
     }
 
     @Test
-    @DisplayName("startTrial: usa 30 días por defecto cuando billingCycleDays es null")
-    void startTrialDefaultsTo30DaysWhenBillingCycleDaysIsNull() {
+    @DisplayName("startTrial: rechaza plan sin período de prueba gratuito (trialDays = 0)")
+    void startTrialRejectsPlanWithoutFreeTrial() {
         UUID userId = UUID.randomUUID();
         UUID planId = UUID.randomUUID();
 
         User user = User.builder().id(userId).email("owner@nexofood.lat").build();
-        SubscriptionPlan plan = SubscriptionPlan.builder()
+        SubscriptionPlan planWithoutTrial = SubscriptionPlan.builder()
                 .id(planId)
-                .name("Plan Sin Ciclo Explícito")
+                .name("Plan Sin Trial")
                 .price(new BigDecimal("39.00"))
-                .billingCycleDays(null)
+                .billingCycleDays(30)
+                .trialDays(0)
                 .isActive(true)
                 .build();
 
         when(currentUserProvider.getCurrentUser()).thenReturn(user);
         when(subscriptionRepository.existsByUserIdAndStatusIn(eq(userId), any())).thenReturn(false);
-        when(planRepository.findById(planId)).thenReturn(Optional.of(plan));
-        when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> {
-            Subscription saved = inv.getArgument(0);
-            saved.setId(UUID.randomUUID());
-            return saved;
-        });
+        when(subscriptionRepository.existsByUserIdAndTrialUsedTrue(userId)).thenReturn(false);
+        when(planRepository.findById(planId)).thenReturn(Optional.of(planWithoutTrial));
 
-        SubscriptionResponse response = subscriptionService.startTrial(planId);
+        assertThrows(BadRequestException.class, () -> subscriptionService.startTrial(
+                SubscriptionCreateRequest.builder()
+                        .planId(planId)
+                        .cardTokenId("tok_trial_123")
+                        .build()
+        ));
+    }
 
-        assertEquals(30, Duration.between(response.startDate(), response.endDate()).toDays());
-        assertEquals(response.startDate().plusDays(30), response.endDate());
+    @Test
+    @DisplayName("startTrial: evita trials infinitos cuando el usuario ya usó un trial anteriormente")
+    void startTrialRejectsSecondTrialAfterPreviousTrialUsed() {
+        UUID userId = UUID.randomUUID();
+        UUID planId = UUID.randomUUID();
+        User user = User.builder().id(userId).email("owner@nexofood.lat").build();
+
+        when(currentUserProvider.getCurrentUser()).thenReturn(user);
+        when(subscriptionRepository.existsByUserIdAndStatusIn(eq(userId), any())).thenReturn(false, true);
+        when(subscriptionRepository.existsByUserIdAndTrialUsedTrue(userId)).thenReturn(false);
+
+        assertThrows(ResourceConflictException.class, () -> subscriptionService.startTrial(
+                SubscriptionCreateRequest.builder()
+                        .planId(planId)
+                        .cardTokenId("tok_trial_123")
+                        .build()
+        ));
+
+        when(subscriptionRepository.existsByUserIdAndStatusIn(eq(userId), any())).thenReturn(false);
+        when(subscriptionRepository.existsByUserIdAndTrialUsedTrue(userId)).thenReturn(true);
+
+        assertThrows(ResourceConflictException.class, () -> subscriptionService.startTrial(
+                SubscriptionCreateRequest.builder()
+                        .planId(planId)
+                        .cardTokenId("tok_trial_456")
+                        .build()
+        ));
     }
 
     @Test
@@ -329,7 +400,8 @@ class SubscriptionTrialExpirationTest {
                 .id(planId)
                 .name("Plan Emprendedor")
                 .price(new BigDecimal("59.00"))
-                .billingCycleDays(trialDays)
+                .billingCycleDays(30)
+                .trialDays(trialDays)
                 .maxProducts(40)
                 .isActive(true)
                 .build();
@@ -337,7 +409,13 @@ class SubscriptionTrialExpirationTest {
         Subscription[] createdSubscription = new Subscription[1];
         when(currentUserProvider.getCurrentUser()).thenReturn(user);
         when(subscriptionRepository.existsByUserIdAndStatusIn(eq(userId), any())).thenReturn(false);
+        when(subscriptionRepository.existsByUserIdAndTrialUsedTrue(userId)).thenReturn(false);
+        when(subscriptionRepository.findFirstByUserIdAndStatusInOrderByCreatedAtDesc(eq(userId), any()))
+                .thenReturn(Optional.empty());
         when(planRepository.findById(planId)).thenReturn(Optional.of(plan));
+        when(mercadoPagoClient.createPreapproval(any())).thenReturn(
+                MpPreapprovalResponse.builder().id("preapp-life-1").status("authorized").build()
+        );
         when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> {
             Subscription s = inv.getArgument(0);
             if (s.getId() == null) {
@@ -348,7 +426,12 @@ class SubscriptionTrialExpirationTest {
         });
 
         // 1. Inicia el trial
-        SubscriptionResponse started = subscriptionService.startTrial(planId);
+        SubscriptionResponse started = subscriptionService.startTrial(
+                SubscriptionCreateRequest.builder()
+                        .planId(planId)
+                        .cardTokenId("tok_life_123")
+                        .build()
+        );
         Subscription trial = createdSubscription[0];
         assertEquals(SubscriptionStatus.TRIAL, started.status());
         assertEquals(trialDays, Duration.between(trial.getStartDate(), trial.getEndDate()).toDays());
@@ -360,14 +443,16 @@ class SubscriptionTrialExpirationTest {
                 .build();
         when(tenantRepository.findById(tenantId)).thenReturn(Optional.of(tenant));
 
-        // 2. Mientras está dentro de los 14 días, la suscripción está vigente
+        // 2. Mientras está dentro de los 14 días, la suscripción está vigente y el tenant efectivamente activo
         assertDoesNotThrow(() -> subscriptionGuard.assertActive(tenantId));
+        assertTrue(tenant.isEffectivelyActive());
 
         // 3. Pasan los 14 días de trial (simulamos desplazamiento temporal de 14 días + 1 segundo)
         trial.setStartDate(trial.getStartDate().minusDays(trialDays).minusSeconds(1));
         trial.setEndDate(trial.getEndDate().minusDays(trialDays).minusSeconds(1));
 
-        // Guard ya rechaza acceso por vencimiento de fecha
+        // Guard y Tenant.isEffectivelyActive() ya rechazan acceso sin desfase incluso antes del scheduler
+        assertFalse(tenant.isEffectivelyActive());
         assertThrows(ResourceConflictException.class, () -> subscriptionGuard.assertActive(tenantId));
 
         // 4. El scheduler procesa el vencimiento al pasar los días de trial
@@ -382,5 +467,65 @@ class SubscriptionTrialExpirationTest {
         assertEquals(SubscriptionStatus.EXPIRED, trial.getStatus());
         assertFalse(tenant.getIsActive());
         assertThrows(ResourceConflictException.class, () -> subscriptionGuard.assertActive(tenantId));
+    }
+
+    @Test
+    @DisplayName("Cancelación de TRIAL vigente: cancela el preapproval en MP pero mantiene el acceso hasta fin del ciclo")
+    void cancelActiveTrialKeepsAccessUntilPeriodEndsAndCancelsPreapproval() {
+        UUID userId = UUID.randomUUID();
+        UUID subId = UUID.randomUUID();
+        User user = User.builder().id(userId).email("owner@nexofood.lat").build();
+        SubscriptionPlan plan = SubscriptionPlan.builder()
+                .id(UUID.randomUUID())
+                .name("Plan Pro")
+                .trialDays(14)
+                .build();
+
+        Subscription activeTrial = Subscription.builder()
+                .id(subId)
+                .user(user)
+                .plan(plan)
+                .status(SubscriptionStatus.TRIAL)
+                .mpPreapprovalId("preapp-trial-cancel")
+                .mpPreapprovalStatus("authorized")
+                .startDate(OffsetDateTime.now().minusDays(3))
+                .endDate(OffsetDateTime.now().plusDays(11))
+                .cancelAtPeriodEnd(false)
+                .trialUsed(true)
+                .build();
+
+        Tenant tenant = Tenant.builder()
+                .id(UUID.randomUUID())
+                .subscription(activeTrial)
+                .isActive(true)
+                .build();
+
+        when(currentUserProvider.getCurrentUser()).thenReturn(user);
+        when(subscriptionRepository.findFirstByUserIdAndStatusInOrderByCreatedAtDesc(eq(userId), any()))
+                .thenReturn(Optional.of(activeTrial));
+        when(mercadoPagoClient.updatePreapprovalStatus("preapp-trial-cancel", "cancelled"))
+                .thenReturn(MpPreapprovalResponse.builder().id("preapp-trial-cancel").status("cancelled").build());
+        when(subscriptionRepository.save(activeTrial)).thenReturn(activeTrial);
+
+        SubscriptionResponse canceled = subscriptionService.cancel();
+
+        assertEquals(SubscriptionStatus.TRIAL, canceled.status());
+        assertTrue(canceled.cancelAtPeriodEnd());
+        assertTrue(tenant.getIsActive());
+        assertTrue(tenant.isEffectivelyActive());
+        verify(mercadoPagoClient).updatePreapprovalStatus("preapp-trial-cancel", "cancelled");
+        verify(tenantRepository, never()).save(any());
+
+        // Al terminar el ciclo, el scheduler pasa a CANCELED y desactiva el tenant
+        activeTrial.setEndDate(OffsetDateTime.now().minusMinutes(1));
+        when(subscriptionRepository.findAllByStatusInAndEndDateBefore(any(), any()))
+                .thenReturn(List.of(activeTrial));
+        when(tenantRepository.findBySubscriptionId(subId)).thenReturn(Optional.of(tenant));
+
+        expirationScheduler.processExpiredSubscriptions();
+
+        assertEquals(SubscriptionStatus.CANCELED, activeTrial.getStatus());
+        assertFalse(activeTrial.getCancelAtPeriodEnd());
+        assertFalse(tenant.getIsActive());
     }
 }

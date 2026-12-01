@@ -48,6 +48,19 @@ public interface DeliveryTrackingService {
     DeliveryEstimateResponse estimateDeliveryBySlug(String slug, Double latitude, Double longitude);
 
     /**
+     * Igual que {@link #estimateDeliveryBySlug(String, Double, Double)} pero considerando
+     * el subtotal de ítems para evaluar si aplica envío gratis por monto mínimo.
+     */
+    default DeliveryEstimateResponse estimateDeliveryBySlug(
+            String slug,
+            Double latitude,
+            Double longitude,
+            java.math.BigDecimal subtotal
+    ) {
+        return estimateDeliveryBySlug(slug, latitude, longitude);
+    }
+
+    /**
      * Inicializa o reactiva la sesión de rastreo cuando el pedido pasa a EN_CAMINO
      * (posicionando inicialmente al repartidor en la ubicación de la tienda si aún no hay pings).
      */

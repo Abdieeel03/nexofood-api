@@ -136,6 +136,18 @@ public interface OrderRepository extends JpaRepository<Order, UUID>, JpaSpecific
 
     long countByTenantId(UUID tenantId);
 
+    long countByTenantIdAndDeliveryStaffIdAndStatusIn(
+            UUID tenantId,
+            UUID deliveryStaffId,
+            Collection<OrderStatus> statuses
+    );
+
+    List<Order> findAllByTenantIdAndDeliveryTypeAndStatusInOrderByCreatedAtAsc(
+            UUID tenantId,
+            DeliveryType deliveryType,
+            Collection<OrderStatus> statuses
+    );
+
     boolean existsByOrderNumberAndTenantId(String orderNumber, UUID tenantId);
 
     @Query("""

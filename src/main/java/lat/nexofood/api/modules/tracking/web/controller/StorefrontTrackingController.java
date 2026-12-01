@@ -19,6 +19,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.math.BigDecimal;
 import java.util.UUID;
 
 @RestController
@@ -80,9 +81,12 @@ public class StorefrontTrackingController {
     public ResponseEntity<ApiResponse<DeliveryEstimateResponse>> estimateDelivery(
             @PathVariable String slug,
             @RequestParam("lat") Double latitude,
-            @RequestParam("lng") Double longitude
+            @RequestParam("lng") Double longitude,
+            @RequestParam(value = "subtotal", required = false) BigDecimal subtotal
     ) {
-        DeliveryEstimateResponse response = trackingService.estimateDeliveryBySlug(slug, latitude, longitude);
+        DeliveryEstimateResponse response = subtotal != null
+                ? trackingService.estimateDeliveryBySlug(slug, latitude, longitude, subtotal)
+                : trackingService.estimateDeliveryBySlug(slug, latitude, longitude);
         return ResponseEntity.ok(
                 ApiResponse.<DeliveryEstimateResponse>builder()
                         .success(true)

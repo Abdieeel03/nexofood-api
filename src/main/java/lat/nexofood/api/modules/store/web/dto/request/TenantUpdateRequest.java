@@ -43,6 +43,18 @@ public record TenantUpdateRequest(
         @DecimalMax(value = "1000.00", message = "El costo de envío no puede superar 1000")
         BigDecimal defaultDeliveryFee,
 
+        @DecimalMin(value = "0.01", message = "El monto mínimo para envío gratis debe ser mayor a 0")
+        @DecimalMax(value = "10000.00", message = "El monto mínimo para envío gratis no puede superar 10000")
+        BigDecimal freeDeliveryMinSubtotal,
+
+        @DecimalMin(value = "0.00", message = "La tarifa máxima de envío no puede ser negativa")
+        @DecimalMax(value = "1000.00", message = "La tarifa máxima de envío no puede superar 1000")
+        BigDecimal maxDeliveryFee,
+
+        Boolean clearFreeDeliveryMinSubtotal,
+
+        Boolean clearMaxDeliveryFee,
+
         Boolean isActive,
 
         LocalTime openingTime,
@@ -55,5 +67,16 @@ public record TenantUpdateRequest(
 
         Boolean takeawayEnabled,
 
-        Boolean dineInEnabled
+        Boolean dineInEnabled,
+
+        @Size(max = 20, message = "El RUC no puede superar los 20 caracteres")
+        String ruc,
+
+        @Size(max = 255, message = "La razón social no puede superar los 255 caracteres")
+        String businessName,
+
+        @Size(max = 255, message = "La dirección fiscal no puede superar los 255 caracteres")
+        String fiscalAddress,
+
+        Boolean allowInvoice
 ) {}

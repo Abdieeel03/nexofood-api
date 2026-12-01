@@ -5,23 +5,30 @@ import lat.nexofood.api.common.exception.ForbiddenException;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.security.CurrentUserProvider;
 import lat.nexofood.api.common.security.TenantAccessService;
+import lat.nexofood.api.modules.notification.application.service.NotificationService;
+import lat.nexofood.api.modules.order.domain.DeliveryStatus;
+import lat.nexofood.api.modules.order.domain.DeliveryType;
 import lat.nexofood.api.modules.order.domain.Order;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
 import lat.nexofood.api.modules.order.infrastructure.repository.OrderRepository;
 import lat.nexofood.api.modules.order.web.dto.response.DriverOrderResponse;
 import lat.nexofood.api.modules.order.web.mapper.DriverOrderMapper;
+import lat.nexofood.api.modules.order.web.mapper.OrderMapper;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.domain.TenantStaffRole;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.OffsetDateTime;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 @Service
-@RequiredArgsConstructor
 public class DriverOrderServiceImpl implements DriverOrderService {
 
     private static final Set<OrderStatus> DRIVER_VISIBLE_STATUSES = EnumSet.of(
@@ -36,6 +43,37 @@ public class DriverOrderServiceImpl implements DriverOrderService {
     private final DriverOrderMapper driverOrderMapper;
     private final CurrentUserProvider currentUserProvider;
     private final TenantAccessService tenantAccessService;
+    private final NotificationService notificationService;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
+
+    @Autowired
+    public DriverOrderServiceImpl(
+            OrderRepository orderRepository,
+            OrderService orderService,
+            DriverOrderMapper driverOrderMapper,
+            CurrentUserProvider currentUserProvider,
+            TenantAccessService tenantAccessService,
+            @Autowired(required = false) NotificationService notificationService
+    ) {
+        this.orderRepository = orderRepository;
+        this.orderService = orderService;
+        this.driverOrderMapper = driverOrderMapper;
+        this.currentUserProvider = currentUserProvider;
+        this.tenantAccessService = tenantAccessService;
+        this.notificationService = notificationService;
+    }
+
+    public DriverOrderServiceImpl(
+            OrderRepository orderRepository,
+            OrderService orderService,
+            DriverOrderMapper driverOrderMapper,
+            CurrentUserProvider currentUserProvider,
+            TenantAccessService tenantAccessService
+    ) {
+        this(orderRepository, orderService, driverOrderMapper, currentUserProvider, tenantAccessService, null);
+    }
 
     @Override
     @Transactional(readOnly = true)
@@ -96,14 +134,109 @@ public class DriverOrderServiceImpl implements DriverOrderService {
         return driverOrderMapper.toResponse(updatedOrder);
     }
 
-    private void validateOrderReadPermission(UUID tenantId, Order order) {
+    @Override
+    @Transactional
+    public DriverOrderResponse updateDeliveryStatus(UUID tenantId, UUID orderId, DeliveryStatus targetStatus) {
+        if (targetStatus == null) {
+            throw new BadRequestException("El estado de delivery destino es obligatorio");
+        }
+
+        Order order = orderRepository.findByIdAndTenantIdForUpdate(orderId, tenantId)
+                .or(() -> orderRepository.findByIdAndTenantId(orderId, tenantId))
+                .orElseThrow(() -> new ResourceNotFoundException("Orden no encontrada con ID: " + orderId));
+
+        if (order.getDeliveryType() != DeliveryType.DELIVERY) {
+            throw new BadRequestException("Los estados de reparto solo aplican a pedidos con modalidad DELIVERY");
+        }
+
+        boolean isPrivileged = isOwnerAdminOrSuperAdmin(tenantId);
+        if (!isPrivileged) {
+            UUID actorUserId = currentUserProvider != null ? currentUserProvider.getCurrentUserId() : null;
+            if (order.getDeliveryStaff() == null
+                    || actorUserId == null
+                    || !actorUserId.equals(order.getDeliveryStaff().getId())) {
+                throw new ForbiddenException("Solo el repartidor asignado a este pedido puede actualizar su estado de reparto");
+            }
+        }
+
+        DeliveryStatus currentDeliveryStatus = OrderMapper.resolveDeliveryStatus(order);
+
+        switch (targetStatus) {
+            case REPARTIDOR_LLEGO -> {
+                if (order.getStatus() != OrderStatus.LISTO_PARA_ENTREGA) {
+                    throw new BadRequestException(
+                            "Solo puedes marcar llegada al local cuando el pedido está LISTO_PARA_ENTREGA"
+                    );
+                }
+                if (currentDeliveryStatus != DeliveryStatus.ESPERANDO_REPARTIDOR
+                        && currentDeliveryStatus != DeliveryStatus.PENDIENTE_ASIGNACION) {
+                    throw new BadRequestException(
+                            "Transición de reparto no permitida: " + currentDeliveryStatus + " → REPARTIDOR_LLEGO"
+                    );
+                }
+                order.setDeliveryStatus(DeliveryStatus.REPARTIDOR_LLEGO);
+                order.setArrivedAtStoreAt(OffsetDateTime.now());
+                Order saved = orderRepository.save(order);
+                if (notificationService != null) {
+                    notificationService.notifyOrderStatusChanged(saved);
+                }
+                if (realtimeEventPublisher != null) {
+                    realtimeEventPublisher.publish(tenantId, RealtimeTopic.ORDERS, "DELIVERY_STATUS_CHANGED", saved.getId(), Map.of("deliveryType", DeliveryType.DELIVERY.name()));
+                    realtimeEventPublisher.publish(tenantId, RealtimeTopic.DISPATCH, "DELIVERY_STATUS_CHANGED", saved.getId(), null);
+                }
+                return driverOrderMapper.toResponse(saved);
+            }
+            case EN_CAMINO -> {
+                if (order.getStatus() != OrderStatus.LISTO_PARA_ENTREGA) {
+                    throw new BadRequestException(
+                            "Solo puedes recibir el pedido para salir a ruta cuando está LISTO_PARA_ENTREGA"
+                    );
+                }
+                if (!isPrivileged && currentDeliveryStatus != DeliveryStatus.REPARTIDOR_LLEGO) {
+                    throw new BadRequestException(
+                            "Debes marcar primero 'Ya llegué al local' antes de confirmar 'Recibí el pedido'"
+                    );
+                }
+                orderService.updateStatus(tenantId, orderId, OrderStatus.EN_CAMINO);
+                if (realtimeEventPublisher != null) {
+                    realtimeEventPublisher.publish(tenantId, RealtimeTopic.DISPATCH, "DELIVERY_STATUS_CHANGED", orderId, null);
+                }
+                Order updated = orderRepository.findByIdAndTenantId(orderId, tenantId)
+                        .orElseThrow(() -> new ResourceNotFoundException("Orden no encontrada con ID: " + orderId));
+                return driverOrderMapper.toResponse(updated);
+            }
+            case ENTREGADO -> {
+                if (order.getStatus() != OrderStatus.EN_CAMINO) {
+                    throw new BadRequestException(
+                            "Solo puedes marcar como ENTREGADO un pedido que ya está EN_CAMINO"
+                    );
+                }
+                orderService.updateStatus(tenantId, orderId, OrderStatus.ENTREGADO);
+                if (realtimeEventPublisher != null) {
+                    realtimeEventPublisher.publish(tenantId, RealtimeTopic.DISPATCH, "DELIVERY_STATUS_CHANGED", orderId, null);
+                }
+                Order updated = orderRepository.findByIdAndTenantId(orderId, tenantId)
+                        .orElseThrow(() -> new ResourceNotFoundException("Orden no encontrada con ID: " + orderId));
+                return driverOrderMapper.toResponse(updated);
+            }
+            default -> throw new BadRequestException(
+                    "Estado de delivery no permitido para acción del repartidor: " + targetStatus
+            );
+        }
+    }
+
+    private boolean isOwnerAdminOrSuperAdmin(UUID tenantId) {
         if (tenantAccessService != null && tenantAccessService.isSuperAdmin()) {
-            return;
+            return true;
         }
         TenantStaffRole role = tenantAccessService != null
                 ? tenantAccessService.getCurrentUserRoleInTenant(tenantId).orElse(null)
                 : null;
-        if (role == TenantStaffRole.OWNER || role == TenantStaffRole.ADMIN) {
+        return role == TenantStaffRole.OWNER || role == TenantStaffRole.ADMIN;
+    }
+
+    private void validateOrderReadPermission(UUID tenantId, Order order) {
+        if (isOwnerAdminOrSuperAdmin(tenantId)) {
             return;
         }
 

@@ -27,6 +27,8 @@ public interface SubscriptionRepository extends JpaRepository<Subscription, UUID
 
     boolean existsByUserIdAndStatusIn(UUID userId, Collection<SubscriptionStatus> statuses);
 
+    boolean existsByUserIdAndTrialUsedTrue(UUID userId);
+
     List<Subscription> findAllByStatus(SubscriptionStatus status);
 
     List<Subscription> findAllByStatusAndMpPreapprovalIdIsNotNull(SubscriptionStatus status);

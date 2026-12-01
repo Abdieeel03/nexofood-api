@@ -41,6 +41,14 @@ public class DeliveryFeeCalculator {
         return calculate(baseFee, routeDistanceKm, pricePerKm);
     }
 
+    public BigDecimal calculateFee(BigDecimal baseFee, BigDecimal routeDistanceKm, BigDecimal maxDeliveryFee) {
+        return calculate(baseFee, routeDistanceKm, pricePerKm, maxDeliveryFee);
+    }
+
+    public BigDecimal calculateFee(BigDecimal baseFee, double routeDistanceKm, BigDecimal maxDeliveryFee) {
+        return calculate(baseFee, routeDistanceKm, pricePerKm, maxDeliveryFee);
+    }
+
     public static BigDecimal calculate(BigDecimal baseFee, BigDecimal routeDistanceKm) {
         return calculate(baseFee, routeDistanceKm, DEFAULT_PRICE_PER_KM);
     }
@@ -50,13 +58,31 @@ public class DeliveryFeeCalculator {
     }
 
     public static BigDecimal calculate(BigDecimal baseFee, double routeDistanceKm, BigDecimal pricePerKm) {
+        return calculate(baseFee, routeDistanceKm, pricePerKm, null);
+    }
+
+    public static BigDecimal calculate(
+            BigDecimal baseFee,
+            double routeDistanceKm,
+            BigDecimal pricePerKm,
+            BigDecimal maxDeliveryFee
+    ) {
         BigDecimal distance = Double.isFinite(routeDistanceKm) && routeDistanceKm > 0
                 ? BigDecimal.valueOf(routeDistanceKm)
                 : BigDecimal.ZERO;
-        return calculate(baseFee, distance, pricePerKm);
+        return calculate(baseFee, distance, pricePerKm, maxDeliveryFee);
     }
 
     public static BigDecimal calculate(BigDecimal baseFee, BigDecimal routeDistanceKm, BigDecimal pricePerKm) {
+        return calculate(baseFee, routeDistanceKm, pricePerKm, null);
+    }
+
+    public static BigDecimal calculate(
+            BigDecimal baseFee,
+            BigDecimal routeDistanceKm,
+            BigDecimal pricePerKm,
+            BigDecimal maxDeliveryFee
+    ) {
         BigDecimal effectiveBaseFee = baseFee != null && baseFee.compareTo(BigDecimal.ZERO) > 0
                 ? baseFee
                 : BigDecimal.ZERO;
@@ -67,8 +93,16 @@ public class DeliveryFeeCalculator {
                 ? pricePerKm
                 : DEFAULT_PRICE_PER_KM;
 
-        return effectiveBaseFee
+        BigDecimal calculated = effectiveBaseFee
                 .add(effectiveDistance.multiply(effectivePricePerKm))
                 .setScale(2, RoundingMode.HALF_UP);
+
+        if (maxDeliveryFee != null && maxDeliveryFee.compareTo(BigDecimal.ZERO) >= 0) {
+            BigDecimal cap = maxDeliveryFee.setScale(2, RoundingMode.HALF_UP);
+            if (calculated.compareTo(cap) > 0) {
+                return cap;
+            }
+        }
+        return calculated;
     }
 }

@@ -12,6 +12,8 @@ public record SubscriptionPlanResponse(
         String name,
         BigDecimal price,
         Integer billingCycleDays,
+        Integer trialDays,
+        Boolean hasTrial,
         Integer maxProducts,
         Boolean isActive,
         OffsetDateTime createdAt,

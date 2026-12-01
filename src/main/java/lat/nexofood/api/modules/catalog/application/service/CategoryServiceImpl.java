@@ -9,9 +9,12 @@ import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductReposit
 import lat.nexofood.api.modules.catalog.web.dto.request.CategoryRequest;
 import lat.nexofood.api.modules.catalog.web.dto.response.CategoryResponse;
 import lat.nexofood.api.modules.catalog.web.mapper.CategoryMapper;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Caching;
 import org.springframework.stereotype.Service;
@@ -29,6 +32,9 @@ public class CategoryServiceImpl implements CategoryService {
     private final TenantRepository tenantRepository;
     private final ProductRepository productRepository;
     private final CategoryMapper categoryMapper;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Override
     @Transactional(readOnly = true)
@@ -82,6 +88,9 @@ public class CategoryServiceImpl implements CategoryService {
             category.setSortOrder(nextSortOrder);
         }
         Category saved = categoryRepository.save(category);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "CATEGORY_CREATED", saved.getId(), null);
+        }
         return categoryMapper.toResponse(saved);
     }
 
@@ -109,6 +118,9 @@ public class CategoryServiceImpl implements CategoryService {
         }
 
         Category updated = categoryRepository.save(category);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "CATEGORY_UPDATED", categoryId, null);
+        }
         return categoryMapper.toResponse(updated);
     }
 
@@ -122,6 +134,9 @@ public class CategoryServiceImpl implements CategoryService {
         Category category = getCategoryOrThrow(tenantId, categoryId);
         category.setIsActive(isActive);
         Category updated = categoryRepository.save(category);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "CATEGORY_STATUS_UPDATED", categoryId, null);
+        }
         return categoryMapper.toResponse(updated);
     }
 
@@ -138,6 +153,9 @@ public class CategoryServiceImpl implements CategoryService {
         Category category = getCategoryOrThrow(tenantId, categoryId);
         category.setSortOrder(sortOrder);
         Category updated = categoryRepository.save(category);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "CATEGORY_REORDERED", categoryId, null);
+        }
         return categoryMapper.toResponse(updated);
     }
 
@@ -158,6 +176,9 @@ public class CategoryServiceImpl implements CategoryService {
         }
 
         categoryRepository.delete(category);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "CATEGORY_DELETED", categoryId, null);
+        }
     }
 
     private Category getCategoryOrThrow(UUID tenantId, UUID categoryId) {

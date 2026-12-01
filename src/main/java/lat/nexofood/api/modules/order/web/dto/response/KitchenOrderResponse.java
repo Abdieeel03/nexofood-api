@@ -13,6 +13,7 @@ public record KitchenOrderResponse(
         UUID id,
         String orderNumber,
         DeliveryType deliveryType,
+        String tableNumber,
         OrderStatus status,
         String customerFirstName,
         String notes,

@@ -13,6 +13,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.ToString;
+import org.hibernate.annotations.ColumnDefault;
 import org.hibernate.annotations.UuidGenerator;
 
 import java.math.BigDecimal;
@@ -46,10 +47,19 @@ public class SubscriptionPlan extends BaseEntity {
     @Builder.Default
     private Integer billingCycleDays = 30;
 
+    @Column(name = "trial_days", nullable = false)
+    @ColumnDefault("0")
+    @Builder.Default
+    private Integer trialDays = 0;
+
     @Column(name = "max_products")
     private Integer maxProducts;
 
     @Column(name = "is_active", nullable = false)
     @Builder.Default
     private Boolean isActive = true;
+
+    public boolean hasFreeTrial() {
+        return trialDays != null && trialDays > 0;
+    }
 }

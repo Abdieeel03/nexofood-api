@@ -16,6 +16,11 @@ springdoc:
 nexofood:
   crypto:
     master-key: ${CRYPTO_MASTER_KEY}
+  lookup:
+    enabled: ${DOCUMENT_LOOKUP_ENABLED:true}
+    provider: ${DOCUMENT_LOOKUP_PROVIDER:DECOLECTA}
+    token: ${DOCUMENT_LOOKUP_TOKEN:}
+    timeout-ms: ${DOCUMENT_LOOKUP_TIMEOUT_MS:5000}
 
 mercadopago:
   allow-test-mode: false

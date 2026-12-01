@@ -1,5 +1,7 @@
 package lat.nexofood.api.modules.order.application.service;
 
+import jakarta.persistence.criteria.Join;
+import jakarta.persistence.criteria.JoinType;
 import jakarta.persistence.criteria.Predicate;
 import lat.nexofood.api.common.audit.AuditAction;
 import lat.nexofood.api.common.audit.SecurityAuditLogger;
@@ -22,10 +24,13 @@ import lat.nexofood.api.modules.catalog.domain.ProductPrice;
 import lat.nexofood.api.modules.catalog.domain.Tax;
 import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductRepository;
 import lat.nexofood.api.modules.identity.domain.CustomerAddress;
+import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.identity.infrastructure.repository.CustomerAddressRepository;
 import lat.nexofood.api.modules.notification.application.service.NotificationService;
 import lat.nexofood.api.modules.order.application.dto.OrderDraft;
 import lat.nexofood.api.modules.order.application.dto.OrderDraftItem;
+import lat.nexofood.api.modules.order.domain.BillingType;
+import lat.nexofood.api.modules.order.domain.DeliveryStatus;
 import lat.nexofood.api.modules.order.domain.DeliveryType;
 import lat.nexofood.api.modules.order.domain.Order;
 import lat.nexofood.api.modules.order.domain.OrderItem;
@@ -33,6 +38,7 @@ import lat.nexofood.api.modules.order.domain.OrderStatus;
 import lat.nexofood.api.modules.order.infrastructure.repository.OrderRepository;
 import lat.nexofood.api.modules.order.web.dto.request.OrderCreateRequest;
 import lat.nexofood.api.modules.order.web.dto.request.OrderItemRequest;
+import lat.nexofood.api.modules.order.web.dto.request.TableOrderCreateRequest;
 import lat.nexofood.api.modules.order.web.dto.response.OrderResponse;
 import lat.nexofood.api.modules.order.web.mapper.OrderItemMapper;
 import lat.nexofood.api.modules.order.web.mapper.OrderMapper;
@@ -40,7 +46,10 @@ import lat.nexofood.api.modules.payment.application.service.PaymentRefundService
 import lat.nexofood.api.modules.payment.domain.Payment;
 import lat.nexofood.api.modules.payment.domain.PaymentStatus;
 import lat.nexofood.api.modules.payment.infrastructure.repository.PaymentRepository;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.application.service.customer.CurrentCustomerResolver;
+import lat.nexofood.api.modules.store.application.service.delivery.DeliveryPricingService;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantCustomer;
 import lat.nexofood.api.modules.store.domain.TenantCustomerId;
@@ -53,10 +62,15 @@ import lat.nexofood.api.modules.subscription.application.service.guard.Subscript
 import lat.nexofood.api.modules.tracking.application.service.DeliveryTrackingService;
 import lat.nexofood.api.modules.tracking.application.service.EtaEstimate;
 import lat.nexofood.api.modules.tracking.application.service.EtaProvider;
+import lat.nexofood.api.modules.billing.application.service.DocumentLookupService;
+import lat.nexofood.api.modules.billing.application.service.ReceiptNumberService;
+import lat.nexofood.api.modules.billing.web.dto.DniLookupResponse;
+import lat.nexofood.api.modules.billing.web.dto.RucLookupResponse;
 import lat.nexofood.api.modules.tracking.application.service.HaversineEtaProvider;
 import org.locationtech.jts.geom.Point;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
@@ -71,10 +85,18 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
 public class OrderServiceImpl implements OrderService {
+
+    private static final Set<String> ALLOWED_TABLE_PAYMENT_METHODS = Set.of(
+            "EFECTIVO",
+            "YAPE_PLIN",
+            "TARJETA",
+            "SALON"
+    );
 
     private final OrderRepository orderRepository;
     private final ProductRepository productRepository;
@@ -99,9 +121,19 @@ public class OrderServiceImpl implements OrderService {
 
     @Autowired(required = false)
     private DeliveryFeeCalculator deliveryFeeCalculator = new DeliveryFeeCalculator();
+    @Autowired(required = false)
+    private DeliveryPricingService deliveryPricingService;
+    @Autowired(required = false)
+    private DocumentLookupService documentLookupService;
+    @Autowired(required = false)
+    private ReceiptNumberService receiptNumberService;
     private final DeliveryTrackingService deliveryTrackingService;
     private final NotificationService notificationService;
     private final PaymentRepository paymentRepository;
+    @Autowired(required = false)
+    private DeliveryDispatchService deliveryDispatchService;
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Autowired
     public OrderServiceImpl(
@@ -497,8 +529,88 @@ public class OrderServiceImpl implements OrderService {
             }
         }
 
-        OrderDraft draft = buildDraftInternal(request, null, tenant, customer);
+        OrderDraft draft = buildDraftInternal(request, null, null, null, null, null, null, tenant, customer);
         Order savedOrder = persistFromDraft(draft, tenant, customer);
+        return orderMapper.toResponse(savedOrder);
+    }
+
+    @Override
+    @Transactional
+    public OrderResponse createTableOrder(UUID tenantId, TableOrderCreateRequest request) {
+        if (request == null || request.items() == null || request.items().isEmpty()) {
+            throw new BadRequestException("La orden debe contener al menos un producto.");
+        }
+        if (request.tableNumber() == null || request.tableNumber().isBlank()) {
+            throw new BadRequestException("El número o identificador de mesa es obligatorio.");
+        }
+
+        String normalizedTableNumber = request.tableNumber().trim();
+        String resolvedPaymentMethod = resolveTablePaymentMethod(request.paymentMethod());
+
+        Tenant tenant = tenantRepository.findById(tenantId)
+                .orElseThrow(() -> new ResourceNotFoundException("Tenant no encontrado con ID: " + tenantId));
+
+        if (Boolean.FALSE.equals(tenant.getIsActive())) {
+            throw new BadRequestException("El restaurante '" + tenant.getName() + "' no se encuentra activo actualmente");
+        }
+        if (subscriptionGuard != null) {
+            subscriptionGuard.assertActive(tenantId);
+        }
+
+        TenantCustomer customer = null;
+        if (currentCustomerResolver != null) {
+            try {
+                customer = currentCustomerResolver.resolveByTenantId(tenantId);
+            } catch (ForbiddenException | BadRequestException e) {
+                throw e;
+            } catch (Exception ignored) {
+                // En pruebas unitarias sin contexto de seguridad se permite customer nulo
+            }
+        }
+
+        OrderCreateRequest orderRequest = OrderCreateRequest.builder()
+                .tenantId(tenantId)
+                .deliveryType(DeliveryType.DINE_IN)
+                .notes(request.notes())
+                .items(request.items())
+                .build();
+
+        OrderDraft draft = buildDraftInternal(
+                orderRequest,
+                request.billingType(),
+                request.dni(),
+                request.customerBillingName(),
+                request.ruc(),
+                request.businessName(),
+                request.fiscalAddress(),
+                tenant,
+                customer,
+                normalizedTableNumber,
+                true
+        );
+
+        Order savedOrder = persistFromDraft(draft, tenant, customer);
+
+        if (paymentRepository != null) {
+            UUID customerId = savedOrder.getCustomerId() != null
+                    ? savedOrder.getCustomerId()
+                    : resolveCustomerUserId(customer);
+            Payment inHousePayment = Payment.builder()
+                    .order(savedOrder)
+                    .tenant(tenant)
+                    .customerId(customerId)
+                    .paymentMethod(resolvedPaymentMethod)
+                    .status(PaymentStatus.APPROVED)
+                    .statusDetail("in_house_table_order")
+                    .amount(savedOrder.getTotal() != null ? savedOrder.getTotal() : draft.total())
+                    .currency("PEN")
+                    .checkoutSnapshot(draft)
+                    .approvedAt(OffsetDateTime.now())
+                    .stockReserved(false)
+                    .build();
+            paymentRepository.save(inHousePayment);
+        }
+
         return orderMapper.toResponse(savedOrder);
     }
 
@@ -521,6 +633,47 @@ public class OrderServiceImpl implements OrderService {
             String ruc,
             TenantCustomer customer
     ) {
+        return buildDraft(request, null, null, ruc, customer);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public OrderDraft buildDraft(
+            OrderCreateRequest request,
+            BillingType billingType,
+            String dni,
+            String ruc,
+            TenantCustomer customer
+    ) {
+        return buildDraft(request, billingType, dni, ruc, null, null, customer);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public OrderDraft buildDraft(
+            OrderCreateRequest request,
+            BillingType billingType,
+            String dni,
+            String ruc,
+            String businessName,
+            String fiscalAddress,
+            TenantCustomer customer
+    ) {
+        return buildDraft(request, billingType, dni, null, ruc, businessName, fiscalAddress, customer);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public OrderDraft buildDraft(
+            OrderCreateRequest request,
+            BillingType billingType,
+            String dni,
+            String customerBillingName,
+            String ruc,
+            String businessName,
+            String fiscalAddress,
+            TenantCustomer customer
+    ) {
         if (request == null || request.items() == null || request.items().isEmpty()) {
             throw new BadRequestException("La orden debe contener al menos un producto.");
         }
@@ -535,26 +688,61 @@ public class OrderServiceImpl implements OrderService {
             throw new ForbiddenException("Tu cuenta ha sido bloqueada por este comercio.");
         }
 
-        return buildDraftInternal(request, ruc, tenant, customer);
+        return buildDraftInternal(request, billingType, dni, customerBillingName, ruc, businessName, fiscalAddress, tenant, customer);
     }
 
     private OrderDraft buildDraftInternal(
             OrderCreateRequest request,
+            BillingType billingType,
+            String dni,
+            String customerBillingName,
             String ruc,
+            String businessName,
+            String fiscalAddress,
             Tenant tenant,
             TenantCustomer customer
+    ) {
+        return buildDraftInternal(
+                request,
+                billingType,
+                dni,
+                customerBillingName,
+                ruc,
+                businessName,
+                fiscalAddress,
+                tenant,
+                customer,
+                null,
+                false
+        );
+    }
+
+    private OrderDraft buildDraftInternal(
+            OrderCreateRequest request,
+            BillingType billingType,
+            String dni,
+            String customerBillingName,
+            String ruc,
+            String businessName,
+            String fiscalAddress,
+            Tenant tenant,
+            TenantCustomer customer,
+            String tableNumber,
+            boolean skipChannelFlagCheck
     ) {
         UUID tenantId = tenant.getId();
         DeliveryType deliveryType = request.deliveryType() != null ? request.deliveryType() : DeliveryType.DELIVERY;
 
-        if (deliveryType == DeliveryType.DELIVERY && Boolean.FALSE.equals(tenant.getDeliveryEnabled())) {
-            throw new BadRequestException("El servicio de delivery no está habilitado para este restaurante.");
-        }
-        if (deliveryType == DeliveryType.TAKEAWAY && Boolean.FALSE.equals(tenant.getTakeawayEnabled())) {
-            throw new BadRequestException("El retiro en tienda (Takeaway) no está habilitado para este restaurante.");
-        }
-        if (deliveryType == DeliveryType.DINE_IN && Boolean.FALSE.equals(tenant.getDineInEnabled())) {
-            throw new BadRequestException("El consumo en local (Dine-in) no está habilitado para este restaurante.");
+        if (!skipChannelFlagCheck) {
+            if (deliveryType == DeliveryType.DELIVERY && Boolean.FALSE.equals(tenant.getDeliveryEnabled())) {
+                throw new BadRequestException("El servicio de delivery no está habilitado para este restaurante.");
+            }
+            if (deliveryType == DeliveryType.TAKEAWAY && Boolean.FALSE.equals(tenant.getTakeawayEnabled())) {
+                throw new BadRequestException("El retiro en tienda (Takeaway) no está habilitado para este restaurante.");
+            }
+            if (deliveryType == DeliveryType.DINE_IN && Boolean.FALSE.equals(tenant.getDineInEnabled())) {
+                throw new BadRequestException("El consumo en local (Dine-in) no está habilitado para este restaurante.");
+            }
         }
 
         UUID customerUserId = resolveCustomerUserId(customer);
@@ -588,7 +776,7 @@ public class OrderServiceImpl implements OrderService {
             );
         }
 
-        BigDecimal deliveryFee = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal estimatedRouteDistanceKm = BigDecimal.ZERO;
         UUID resolvedAddressId = address != null ? address.getId() : null;
         Double resolvedLatitude = null;
         Double resolvedLongitude = null;
@@ -616,15 +804,9 @@ public class OrderServiceImpl implements OrderService {
                         tenant.getLocation(),
                         resolvedDeliveryLocation
                 );
-                DeliveryFeeCalculator calculator = deliveryFeeCalculator != null
-                        ? deliveryFeeCalculator
-                        : new DeliveryFeeCalculator();
-                deliveryFee = calculator.calculateFee(
-                        tenant.getDefaultDeliveryFee(),
-                        estimate.estimatedRouteDistanceKm()
-                );
-            } else if (tenant.getDefaultDeliveryFee() != null) {
-                deliveryFee = tenant.getDefaultDeliveryFee().setScale(2, RoundingMode.HALF_UP);
+                if (estimate != null && estimate.estimatedRouteDistanceKm() != null) {
+                    estimatedRouteDistanceKm = estimate.estimatedRouteDistanceKm();
+                }
             }
             resolvedLatitude = GeoUtils.getLatitude(resolvedDeliveryLocation);
             resolvedLongitude = GeoUtils.getLongitude(resolvedDeliveryLocation);
@@ -695,17 +877,78 @@ public class OrderServiceImpl implements OrderService {
             accumulatedTaxTotal = accumulatedTaxTotal.add(draftItem.taxAmount());
         }
 
-        BigDecimal total = accumulatedSubtotal.add(accumulatedTaxTotal).add(deliveryFee).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal itemsTotal = accumulatedSubtotal.add(accumulatedTaxTotal).setScale(2, RoundingMode.HALF_UP);
+        DeliveryPricingService pricing = deliveryPricingService != null
+                ? deliveryPricingService
+                : new DeliveryPricingService(deliveryFeeCalculator != null ? deliveryFeeCalculator : new DeliveryFeeCalculator());
+        BigDecimal deliveryFee = pricing.quote(
+                tenant,
+                deliveryType,
+                estimatedRouteDistanceKm,
+                itemsTotal
+        ).deliveryFee();
+
+        BigDecimal total = itemsTotal.add(deliveryFee).setScale(2, RoundingMode.HALF_UP);
+
+        String normalizedDni = dni != null && !dni.isBlank() ? dni.trim() : null;
+        String normalizedRuc = ruc != null && !ruc.isBlank() ? ruc.trim() : null;
+        String normalizedBillingName = customerBillingName != null && !customerBillingName.isBlank()
+                ? customerBillingName.trim()
+                : null;
+        String normalizedBusinessName = businessName != null && !businessName.isBlank()
+                ? businessName.trim()
+                : null;
+        String normalizedFiscalAddress = fiscalAddress != null && !fiscalAddress.isBlank()
+                ? fiscalAddress.trim()
+                : null;
+
+        BillingType resolvedBillingType = resolveAndValidateBilling(tenant, billingType, normalizedDni, normalizedRuc);
+
+        if (resolvedBillingType == BillingType.BOLETA) {
+            normalizedBusinessName = null;
+            normalizedFiscalAddress = null;
+            if (documentLookupService != null && normalizedDni != null) {
+                DniLookupResponse dniLookup = documentLookupService.lookupDni(normalizedDni);
+                if (!dniLookup.unavailable() && dniLookup.fullName() != null && !dniLookup.fullName().isBlank()) {
+                    normalizedBillingName = dniLookup.fullName();
+                }
+            }
+        } else if (resolvedBillingType == BillingType.FACTURA) {
+            normalizedBillingName = null;
+            if (documentLookupService != null && normalizedRuc != null) {
+                RucLookupResponse rucLookup = documentLookupService.lookupRuc(normalizedRuc);
+                if (!rucLookup.unavailable()) {
+                    if (!rucLookup.activeAndHabido()) {
+                        throw new BadRequestException(
+                                "El RUC " + normalizedRuc + " debe encontrarse ACTIVO y HABIDO en SUNAT.");
+                    }
+                    normalizedBusinessName = rucLookup.businessName();
+                    if (rucLookup.fiscalAddress() != null && !rucLookup.fiscalAddress().isBlank()) {
+                        normalizedFiscalAddress = rucLookup.fiscalAddress();
+                    }
+                }
+            }
+        } else {
+            normalizedBillingName = null;
+            normalizedBusinessName = null;
+            normalizedFiscalAddress = null;
+        }
 
         return OrderDraft.builder()
                 .tenantId(tenantId)
                 .customerUserId(customerUserId)
                 .deliveryType(deliveryType)
+                .tableNumber(tableNumber)
                 .customerAddressId(resolvedAddressId)
                 .deliveryAddress(resolvedDeliveryAddress)
                 .deliveryLatitude(resolvedLatitude)
                 .deliveryLongitude(resolvedLongitude)
-                .ruc(ruc != null && !ruc.isBlank() ? ruc.trim() : null)
+                .billingType(resolvedBillingType)
+                .dni(normalizedDni)
+                .customerBillingName(normalizedBillingName)
+                .ruc(normalizedRuc)
+                .businessName(normalizedBusinessName)
+                .fiscalAddress(normalizedFiscalAddress)
                 .notes(request.notes())
                 .subtotal(accumulatedSubtotal)
                 .taxTotal(accumulatedTaxTotal)
@@ -713,6 +956,53 @@ public class OrderServiceImpl implements OrderService {
                 .total(total)
                 .items(draftItems)
                 .build();
+    }
+
+    private BillingType resolveAndValidateBilling(Tenant tenant, BillingType billingType, String dni, String ruc) {
+        boolean tenantBillingEnabled = tenant != null && tenant.isBillingEnabled();
+        if (!tenantBillingEnabled) {
+            if (billingType != null || dni != null || ruc != null) {
+                throw new BadRequestException("Este comercio no tiene habilitada la emisión de boletas ni facturas (solo nota de pedido).");
+            }
+            return null;
+        }
+        if (billingType == BillingType.FACTURA && !tenant.allowsInvoice()) {
+            throw new BadRequestException("Este comercio solo emite boletas de venta.");
+        }
+        if (billingType == BillingType.BOLETA) {
+            if (ruc != null) {
+                throw new BadRequestException("No debes enviar RUC cuando seleccionas BOLETA.");
+            }
+            if (dni == null || !dni.matches("^\\d{8}$")) {
+                throw new BadRequestException("Para BOLETA debes ingresar un DNI válido de 8 dígitos.");
+            }
+            return BillingType.BOLETA;
+        }
+        if (billingType == BillingType.FACTURA) {
+            if (dni != null) {
+                throw new BadRequestException("No debes enviar DNI cuando seleccionas FACTURA.");
+            }
+            if (ruc == null || !ruc.matches("^(10|20)\\d{9}$")) {
+                throw new BadRequestException("Para FACTURA debes ingresar un RUC válido de 11 dígitos que empiece con 10 o 20.");
+            }
+            return BillingType.FACTURA;
+        }
+        if (ruc != null) {
+            if (!tenant.allowsInvoice()) {
+                throw new BadRequestException("Este comercio solo emite boletas de venta.");
+            }
+            if (!ruc.matches("^(10|20)\\d{9}$")) {
+                throw new BadRequestException("El RUC debe tener 11 dígitos y empezar con 10 o 20.");
+            }
+            return BillingType.FACTURA;
+        }
+        if (dni != null) {
+            if (!dni.matches("^\\d{8}$")) {
+                throw new BadRequestException("El DNI debe tener 8 dígitos.");
+            }
+            return BillingType.BOLETA;
+        }
+        return null;
     }
 
     @Override
@@ -749,6 +1039,10 @@ public class OrderServiceImpl implements OrderService {
         }
 
         String orderNumber = generateSequentialOrderNumber(tenantId);
+        DeliveryType resolvedDeliveryType = draft.deliveryType() != null ? draft.deliveryType() : DeliveryType.DELIVERY;
+        DeliveryStatus initialDeliveryStatus = resolvedDeliveryType == DeliveryType.DELIVERY
+                ? DeliveryStatus.PENDIENTE_ASIGNACION
+                : DeliveryStatus.NO_REPARTO;
 
         Order order = Order.builder()
                 .tenant(tenant)
@@ -756,9 +1050,16 @@ public class OrderServiceImpl implements OrderService {
                 .customerId(draft.customerUserId())
                 .address(address)
                 .orderNumber(orderNumber)
+                .billingType(draft.billingType())
+                .dni(draft.dni())
+                .customerBillingName(draft.customerBillingName())
                 .ruc(draft.ruc())
-                .deliveryType(draft.deliveryType() != null ? draft.deliveryType() : DeliveryType.DELIVERY)
+                .businessName(draft.businessName())
+                .fiscalAddress(draft.fiscalAddress())
+                .deliveryType(resolvedDeliveryType)
+                .tableNumber(draft.tableNumber())
                 .status(OrderStatus.PENDIENTE)
+                .deliveryStatus(initialDeliveryStatus)
                 .deliveryAddress(draft.deliveryAddress())
                 .deliveryLocation(deliveryLocation)
                 .deliveryFee(draft.deliveryFee() != null ? draft.deliveryFee() : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP))
@@ -768,6 +1069,10 @@ public class OrderServiceImpl implements OrderService {
                 .notes(draft.notes())
                 .items(new ArrayList<>())
                 .build();
+
+        if (receiptNumberService != null && order.getBillingType() != null && tenant.isBillingEnabled()) {
+            receiptNumberService.assignReceiptToOrder(order, tenant);
+        }
 
         if (draft.items() != null && !draft.items().isEmpty()) {
             Map<UUID, Integer> quantitiesByProduct = new LinkedHashMap<>();
@@ -830,6 +1135,10 @@ public class OrderServiceImpl implements OrderService {
         Order savedOrder = orderRepository.save(order);
         if (notificationService != null) {
             notificationService.notifyNewOrder(savedOrder != null ? savedOrder : order);
+        }
+        publishOrderEvent(savedOrder != null ? savedOrder : order, "ORDER_CREATED");
+        if (!skipStockConsumption) {
+            publishStockEvent(tenantId);
         }
         return savedOrder;
     }
@@ -909,6 +1218,8 @@ public class OrderServiceImpl implements OrderService {
         if (notificationService != null) {
             notificationService.notifyOrderStatusChanged(savedOrder != null ? savedOrder : order);
         }
+        publishOrderEvent(savedOrder != null ? savedOrder : order, "ORDER_CANCELED");
+        publishStockEvent(tenantId);
 
         securityAuditLogger.logEvent(
                 AuditAction.ORDER_CANCELLATION,
@@ -925,6 +1236,9 @@ public class OrderServiceImpl implements OrderService {
     public OrderResponse findByIdAndTenant(UUID orderId, UUID tenantId) {
         Order order = orderRepository.findByIdAndTenantId(orderId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("Orden no encontrada con ID: " + orderId));
+        if (isWaiterOnly(tenantId) && order.getDeliveryType() == DeliveryType.DELIVERY) {
+            throw new ForbiddenException("El rol MESERO solo puede consultar pedidos en salón (DINE_IN) o para llevar (TAKEAWAY)");
+        }
         return orderMapper.toResponse(order);
     }
 
@@ -945,11 +1259,22 @@ public class OrderServiceImpl implements OrderService {
             DeliveryType deliveryType,
             OffsetDateTime fromDate,
             OffsetDateTime toDate,
+            OffsetDateTime deliveredFrom,
+            String search,
             Pageable pageable
     ) {
+        int safeSize = Math.min(Math.max(pageable.getPageSize(), 1), 100);
+        Pageable safePageable = safeSize == pageable.getPageSize()
+                ? pageable
+                : PageRequest.of(pageable.getPageNumber(), safeSize, pageable.getSort());
+        boolean waiterOnly = isWaiterOnly(tenantId);
+
         Specification<Order> spec = (root, query, cb) -> {
             List<Predicate> predicates = new ArrayList<>();
             predicates.add(cb.equal(root.get("tenant").get("id"), tenantId));
+            if (waiterOnly) {
+                predicates.add(root.get("deliveryType").in(DeliveryType.DINE_IN, DeliveryType.TAKEAWAY));
+            }
             if (status != null) {
                 predicates.add(cb.equal(root.get("status"), status));
             }
@@ -962,10 +1287,31 @@ public class OrderServiceImpl implements OrderService {
             if (toDate != null) {
                 predicates.add(cb.lessThanOrEqualTo(root.get("createdAt"), toDate));
             }
+            if (deliveredFrom != null) {
+                predicates.add(
+                        cb.or(
+                                cb.notEqual(root.get("status"), OrderStatus.ENTREGADO),
+                                cb.greaterThanOrEqualTo(root.get("updatedAt"), deliveredFrom)
+                        )
+                );
+            }
+            if (search != null && !search.isBlank()) {
+                String pattern = "%" + search.trim().toLowerCase() + "%";
+                Join<Order, TenantCustomer> customerJoin = root.join("customer", JoinType.LEFT);
+                Join<TenantCustomer, User> userJoin = customerJoin.join("user", JoinType.LEFT);
+                predicates.add(
+                        cb.or(
+                                cb.like(cb.lower(root.get("orderNumber")), pattern),
+                                cb.like(cb.lower(cb.coalesce(root.get("tableNumber"), "")), pattern),
+                                cb.like(cb.lower(userJoin.get("fullName")), pattern),
+                                cb.like(cb.lower(userJoin.get("email")), pattern)
+                        )
+                );
+            }
             return cb.and(predicates.toArray(new Predicate[0]));
         };
 
-        Page<Order> page = orderRepository.findAll(spec, pageable);
+        Page<Order> page = orderRepository.findAll(spec, safePageable);
         return PageResponse.from(page.map(orderMapper::toResponse));
     }
 
@@ -1071,6 +1417,15 @@ public class OrderServiceImpl implements OrderService {
         }
 
         order.setStatus(newStatus);
+        if (order.getDeliveryType() != DeliveryType.DELIVERY) {
+            order.setDeliveryStatus(DeliveryStatus.NO_REPARTO);
+        } else if (newStatus == OrderStatus.LISTO_PARA_ENTREGA) {
+            order.setDeliveryStatus(DeliveryStatus.ESPERANDO_REPARTIDOR);
+        } else if (newStatus == OrderStatus.EN_CAMINO) {
+            order.setDeliveryStatus(DeliveryStatus.EN_CAMINO);
+        } else if (newStatus == OrderStatus.ENTREGADO) {
+            order.setDeliveryStatus(DeliveryStatus.ENTREGADO);
+        }
         OffsetDateTime now = OffsetDateTime.now();
 
         if (newStatus == OrderStatus.EN_CAMINO) {
@@ -1085,6 +1440,18 @@ public class OrderServiceImpl implements OrderService {
         }
 
         Order savedOrder = orderRepository.save(order);
+
+        if (newStatus == OrderStatus.LISTO_PARA_ENTREGA
+                && savedOrder != null
+                && savedOrder.getDeliveryType() == DeliveryType.DELIVERY
+                && deliveryDispatchService != null) {
+            deliveryDispatchService.onOrderReadyForDelivery(savedOrder);
+            savedOrder = orderRepository.findByIdAndTenantId(savedOrder.getId(), tenantId).orElse(savedOrder);
+        } else if (newStatus == OrderStatus.CANCELADO
+                && savedOrder != null
+                && deliveryDispatchService != null) {
+            deliveryDispatchService.cancelPendingOffersForOrder(savedOrder.getId());
+        }
 
         if (newStatus == OrderStatus.EN_CAMINO && deliveryTrackingService != null) {
             deliveryTrackingService.onOrderDispatched(savedOrder);
@@ -1108,6 +1475,10 @@ public class OrderServiceImpl implements OrderService {
 
         if (notificationService != null) {
             notificationService.notifyOrderStatusChanged(savedOrder != null ? savedOrder : order);
+        }
+        publishOrderEvent(savedOrder != null ? savedOrder : order, "ORDER_STATUS_CHANGED");
+        if (newStatus == OrderStatus.CANCELADO) {
+            publishStockEvent(tenantId);
         }
 
         return orderMapper.toResponse(savedOrder);
@@ -1145,6 +1516,8 @@ public class OrderServiceImpl implements OrderService {
         if (notificationService != null) {
             notificationService.notifyOrderStatusChanged(savedOrder != null ? savedOrder : order);
         }
+        publishOrderEvent(savedOrder != null ? savedOrder : order, "ORDER_RELEASED");
+        publishStockEvent(tenantId);
         return orderMapper.toResponse(savedOrder);
     }
 
@@ -1183,6 +1556,8 @@ public class OrderServiceImpl implements OrderService {
             if (notificationService != null) {
                 notificationService.notifyOrderStatusChanged(saved != null ? saved : locked);
             }
+            publishOrderEvent(saved != null ? saved : locked, "ORDER_EXPIRED_RELEASED");
+            publishStockEvent(tenantId);
             released++;
         }
         return released;
@@ -1198,7 +1573,11 @@ public class OrderServiceImpl implements OrderService {
         order.setStatus(OrderStatus.CANCELADO);
         order.setEstimatedDeliveryMinutes(null);
         order.setEstimatedArrivalAt(null);
-        orderRepository.save(order);
+        Order savedOrder = orderRepository.save(order);
+        publishOrderEvent(savedOrder != null ? savedOrder : order, "ORDER_CANCELED");
+        if (order.getTenant() != null) {
+            publishStockEvent(order.getTenant().getId());
+        }
     }
 
     @Override
@@ -1225,11 +1604,22 @@ public class OrderServiceImpl implements OrderService {
         }
 
         order.setDeliveryStaff(staffMember.getUser());
+        if (order.getStatus() == OrderStatus.LISTO_PARA_ENTREGA
+                && (order.getDeliveryStatus() == null || order.getDeliveryStatus() == DeliveryStatus.PENDIENTE_ASIGNACION)) {
+            order.setDeliveryStatus(DeliveryStatus.ESPERANDO_REPARTIDOR);
+        }
         applyStoreToCustomerEtaIfPossible(order);
 
         Order saved = orderRepository.save(order);
+        if (deliveryDispatchService != null) {
+            deliveryDispatchService.cancelPendingOffersForOrder(saved.getId());
+        }
         if (saved.getStatus() == OrderStatus.EN_CAMINO && deliveryTrackingService != null) {
             deliveryTrackingService.onOrderDispatched(saved);
+        }
+        publishOrderEvent(saved, "DRIVER_ASSIGNED");
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.DISPATCH, "DRIVER_ASSIGNED", saved.getId(), null);
         }
         return orderMapper.toResponse(saved);
     }
@@ -1364,6 +1754,58 @@ public class OrderServiceImpl implements OrderService {
         }
         if (!quantitiesByProduct.isEmpty()) {
             productStockService.restoreStock(order.getTenant().getId(), quantitiesByProduct);
+        }
+    }
+
+    private boolean isWaiterOnly(UUID tenantId) {
+        if (tenantAccessService == null || tenantId == null) {
+            return false;
+        }
+        try {
+            if (tenantAccessService.isSuperAdmin()) {
+                return false;
+            }
+            return tenantAccessService.getCurrentUserRoleInTenant(tenantId)
+                    .map(role -> role == TenantStaffRole.MESERO)
+                    .orElse(false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private String resolveTablePaymentMethod(String paymentMethod) {
+        if (paymentMethod == null || paymentMethod.isBlank()) {
+            return "EFECTIVO";
+        }
+        String normalized = paymentMethod.trim().toUpperCase();
+        if (!ALLOWED_TABLE_PAYMENT_METHODS.contains(normalized)) {
+            throw new BadRequestException(
+                    "Método de pago no válido para pedido en mesa. Valores permitidos: EFECTIVO, YAPE_PLIN, TARJETA, SALON"
+            );
+        }
+        return normalized;
+    }
+
+    private void publishOrderEvent(Order order, String action) {
+        if (realtimeEventPublisher == null || order == null || order.getTenant() == null) {
+            return;
+        }
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        if (order.getDeliveryType() != null) {
+            metadata.put("deliveryType", order.getDeliveryType().name());
+        }
+        if (order.getStatus() != null) {
+            metadata.put("status", order.getStatus().name());
+        }
+        if (order.getTableNumber() != null && !order.getTableNumber().isBlank()) {
+            metadata.put("tableNumber", order.getTableNumber());
+        }
+        realtimeEventPublisher.publish(order.getTenant().getId(), RealtimeTopic.ORDERS, action, order.getId(), metadata);
+    }
+
+    private void publishStockEvent(UUID tenantId) {
+        if (realtimeEventPublisher != null && tenantId != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "STOCK_UPDATED");
         }
     }
 

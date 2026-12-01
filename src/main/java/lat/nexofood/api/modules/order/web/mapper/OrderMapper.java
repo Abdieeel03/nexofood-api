@@ -2,6 +2,7 @@ package lat.nexofood.api.modules.order.web.mapper;
 
 import lat.nexofood.api.common.util.GeoUtils;
 import lat.nexofood.api.modules.identity.domain.User;
+import lat.nexofood.api.modules.order.domain.DeliveryStatus;
 import lat.nexofood.api.modules.order.domain.DeliveryType;
 import lat.nexofood.api.modules.order.domain.Order;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
@@ -69,9 +70,21 @@ public class OrderMapper {
                 .deliveryStaffId(deliveryStaff != null ? deliveryStaff.getId() : null)
                 .deliveryStaffName(deliveryStaff != null ? deliveryStaff.getFullName() : null)
                 .orderNumber(order.getOrderNumber())
+                .billingType(order.getBillingType())
+                .dni(order.getDni())
+                .customerBillingName(order.getCustomerBillingName())
                 .ruc(order.getRuc())
+                .businessName(order.getBusinessName())
+                .fiscalAddress(order.getFiscalAddress())
+                .receiptNumber(order.getReceiptNumber())
+                .receiptIssuedAt(order.getReceiptIssuedAt())
+                .issuerRuc(order.getIssuerRuc())
+                .issuerBusinessName(order.getIssuerBusinessName())
+                .issuerFiscalAddress(order.getIssuerFiscalAddress())
                 .deliveryType(order.getDeliveryType())
+                .tableNumber(order.getTableNumber())
                 .status(order.getStatus())
+                .deliveryStatus(resolveDeliveryStatus(order))
                 .deliveryAddress(order.getDeliveryAddress())
                 .deliveryLatitude(GeoUtils.getLatitude(order.getDeliveryLocation()))
                 .deliveryLongitude(GeoUtils.getLongitude(order.getDeliveryLocation()))
@@ -106,5 +119,27 @@ public class OrderMapper {
             return "Tu pedido estará en tu casa en ~" + order.getEstimatedDeliveryMinutes() + " min";
         }
         return null;
+    }
+
+    public static DeliveryStatus resolveDeliveryStatus(Order order) {
+        if (order == null) {
+            return null;
+        }
+        if (order.getDeliveryType() != null && order.getDeliveryType() != DeliveryType.DELIVERY) {
+            return DeliveryStatus.NO_REPARTO;
+        }
+        if (order.getDeliveryStatus() != null) {
+            return order.getDeliveryStatus();
+        }
+        if (order.getStatus() == OrderStatus.ENTREGADO) {
+            return DeliveryStatus.ENTREGADO;
+        }
+        if (order.getStatus() == OrderStatus.EN_CAMINO) {
+            return DeliveryStatus.EN_CAMINO;
+        }
+        if (order.getStatus() == OrderStatus.LISTO_PARA_ENTREGA) {
+            return DeliveryStatus.ESPERANDO_REPARTIDOR;
+        }
+        return DeliveryStatus.PENDIENTE_ASIGNACION;
     }
 }

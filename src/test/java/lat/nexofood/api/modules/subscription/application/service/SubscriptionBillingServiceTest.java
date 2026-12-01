@@ -1,7 +1,9 @@
 package lat.nexofood.api.modules.subscription.application.service;
 
 import lat.nexofood.api.common.exception.PaymentGatewayException;
+import lat.nexofood.api.common.exception.ResourceConflictException;
 import lat.nexofood.api.common.security.CurrentUserProvider;
+import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductRepository;
 import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.payment.infrastructure.mercadopago.FrontendProperties;
 import lat.nexofood.api.modules.payment.infrastructure.mercadopago.MercadoPagoClient;
@@ -69,6 +71,8 @@ class SubscriptionBillingServiceTest {
     private CurrentUserProvider currentUserProvider;
     @Mock
     private MercadoPagoClient mercadoPagoClient;
+    @Mock
+    private ProductRepository productRepository;
 
     private MercadoPagoProperties properties;
     private SubscriptionBillingServiceImpl billingService;
@@ -94,7 +98,9 @@ class SubscriptionBillingServiceTest {
                 properties,
                 frontendProperties,
                 new PaymentMapper(),
-                subscriptionMapper
+                subscriptionMapper,
+                productRepository,
+                null
         );
 
         subscriptionService = new SubscriptionServiceImpl(
@@ -341,7 +347,7 @@ class SubscriptionBillingServiceTest {
     }
 
     @Test
-    @DisplayName("startCheckout (tarjeta directa en TRIAL vigente): activa a ACTIVE preservando la fecha de fin del TRIAL")
+    @DisplayName("startCheckout (tarjeta directa en TRIAL vigente): mantiene TRIAL y preserva fecha de fin del TRIAL hasta el primer cobro")
     void startCheckoutWithCardTokenOnActiveTrialPreservesTrialEndDate() {
         OffsetDateTime trialEnd = OffsetDateTime.now().plusDays(12);
         UUID subId = UUID.randomUUID();
@@ -364,7 +370,6 @@ class SubscriptionBillingServiceTest {
         when(currentUserProvider.getCurrentUser()).thenReturn(owner);
         when(planRepository.findById(planPro.getId())).thenReturn(Optional.of(planPro));
         when(tenantRepository.findByOwnerId(owner.getId())).thenReturn(Optional.of(tenant));
-        when(tenantRepository.findBySubscriptionId(subId)).thenReturn(Optional.of(tenant));
         when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> inv.getArgument(0));
 
         ArgumentCaptor<MpPreapprovalRequest> reqCaptor = ArgumentCaptor.forClass(MpPreapprovalRequest.class);
@@ -384,7 +389,7 @@ class SubscriptionBillingServiceTest {
                         .build()
         );
 
-        assertEquals(SubscriptionStatus.ACTIVE, response.status());
+        assertEquals(SubscriptionStatus.TRIAL, response.status());
         assertEquals("authorized", response.mpPreapprovalStatus());
         assertEquals(trialEnd, trialSub.getEndDate());
         assertNotNull(reqCaptor.getValue().autoRecurring().startDate());
@@ -496,5 +501,175 @@ class SubscriptionBillingServiceTest {
         assertEquals("APP_USR-platform-public-key-123", enabledConfig.publicKey());
         assertEquals("PEN", enabledConfig.currency());
         assertTrue(enabledConfig.cardPaymentsEnabled());
+    }
+
+    @Test
+    @DisplayName("startTrialWithCard: registra tarjeta, difiere primer cobro al fin del trial y marca trialUsed=true")
+    void startTrialWithCardDefersChargeToTrialEndAndMarksTrialUsed() {
+        planPro.setTrialDays(14);
+        when(subscriptionRepository.findFirstByUserIdAndStatusInOrderByCreatedAtDesc(owner.getId(), List.of(SubscriptionStatus.PENDING)))
+                .thenReturn(Optional.empty());
+
+        Subscription[] savedHolder = new Subscription[1];
+        when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> {
+            Subscription s = inv.getArgument(0);
+            if (s.getId() == null) {
+                s.setId(UUID.randomUUID());
+            }
+            savedHolder[0] = s;
+            return s;
+        });
+
+        ArgumentCaptor<MpPreapprovalRequest> reqCaptor = ArgumentCaptor.forClass(MpPreapprovalRequest.class);
+        when(mercadoPagoClient.createPreapproval(reqCaptor.capture())).thenReturn(
+                MpPreapprovalResponse.builder()
+                        .id("preapp-trial-card-001")
+                        .status("authorized")
+                        .build()
+        );
+
+        SubscriptionResponse response = billingService.startTrialWithCard(owner, planPro, "tok_trial_card", null);
+
+        assertEquals(SubscriptionStatus.TRIAL, response.status());
+        assertEquals("preapp-trial-card-001", response.mpPreapprovalId());
+        assertTrue(savedHolder[0].getTrialUsed());
+        assertEquals("tok_trial_card", reqCaptor.getValue().cardTokenId());
+        assertEquals("authorized", reqCaptor.getValue().status());
+        assertNotNull(reqCaptor.getValue().autoRecurring().startDate());
+    }
+
+    @Test
+    @DisplayName("startTrialWithCard: rechaza si Mercado Pago no autoriza la tarjeta")
+    void startTrialWithCardThrowsWhenMpDoesNotAuthorize() {
+        planPro.setTrialDays(14);
+        when(subscriptionRepository.findFirstByUserIdAndStatusInOrderByCreatedAtDesc(owner.getId(), List.of(SubscriptionStatus.PENDING)))
+                .thenReturn(Optional.empty());
+        when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> {
+            Subscription s = inv.getArgument(0);
+            if (s.getId() == null) {
+                s.setId(UUID.randomUUID());
+            }
+            return s;
+        });
+        when(mercadoPagoClient.createPreapproval(any())).thenReturn(
+                MpPreapprovalResponse.builder()
+                        .id("preapp-trial-pending")
+                        .status("pending")
+                        .build()
+        );
+
+        assertThrows(PaymentGatewayException.class,
+                () -> billingService.startTrialWithCard(owner, planPro, "tok_bad_card", null));
+    }
+
+    @Test
+    @DisplayName("Cambio de plan (downgrade): rechaza en TRIAL y en ACTIVE si el restaurante supera maxProducts del plan destino")
+    void startCheckoutRejectsDowngradeWhenProductsExceedTargetPlanLimit() {
+        UUID tenantId = UUID.randomUUID();
+        SubscriptionPlan planBasico = SubscriptionPlan.builder()
+                .id(UUID.randomUUID())
+                .name("Plan Básico")
+                .price(new BigDecimal("19.90"))
+                .billingCycleDays(30)
+                .maxProducts(10)
+                .isActive(true)
+                .build();
+
+        Subscription activeSub = Subscription.builder()
+                .id(UUID.randomUUID())
+                .user(owner)
+                .plan(planPro)
+                .status(SubscriptionStatus.ACTIVE)
+                .mpPreapprovalId("preapp-pro")
+                .mpPreapprovalStatus("authorized")
+                .startDate(OffsetDateTime.now().minusDays(5))
+                .endDate(OffsetDateTime.now().plusDays(25))
+                .cancelAtPeriodEnd(false)
+                .build();
+
+        Tenant tenant = Tenant.builder()
+                .id(tenantId)
+                .owner(owner)
+                .subscription(activeSub)
+                .isActive(true)
+                .build();
+
+        when(currentUserProvider.getCurrentUser()).thenReturn(owner);
+        when(planRepository.findById(planBasico.getId())).thenReturn(Optional.of(planBasico));
+        when(tenantRepository.findByOwnerId(owner.getId())).thenReturn(Optional.of(tenant));
+        when(productRepository.countByTenantId(tenantId)).thenReturn(15L);
+
+        assertThrows(ResourceConflictException.class,
+                () -> billingService.startCheckout(planBasico.getId()));
+        verify(mercadoPagoClient, never()).createPreapproval(any());
+
+        // También rechaza en TRIAL
+        activeSub.setStatus(SubscriptionStatus.TRIAL);
+        assertThrows(ResourceConflictException.class,
+                () -> billingService.startCheckout(planBasico.getId()));
+        verify(mercadoPagoClient, never()).createPreapproval(any());
+    }
+
+    @Test
+    @DisplayName("Cambio de plan (upgrade/downgrade válido): cancela preapproval anterior y crea nuevo diferido al fin del período")
+    void startCheckoutAllowsValidPlanChangeDuringActiveSubscription() {
+        UUID tenantId = UUID.randomUUID();
+        OffsetDateTime currentEnd = OffsetDateTime.now().plusDays(20);
+        SubscriptionPlan planEnterprise = SubscriptionPlan.builder()
+                .id(UUID.randomUUID())
+                .name("Plan Enterprise")
+                .price(new BigDecimal("149.90"))
+                .billingCycleDays(30)
+                .maxProducts(500)
+                .isActive(true)
+                .build();
+
+        Subscription activeSub = Subscription.builder()
+                .id(UUID.randomUUID())
+                .user(owner)
+                .plan(planPro)
+                .status(SubscriptionStatus.ACTIVE)
+                .mpPreapprovalId("preapp-old-pro")
+                .mpPreapprovalStatus("authorized")
+                .startDate(OffsetDateTime.now().minusDays(10))
+                .endDate(currentEnd)
+                .cancelAtPeriodEnd(false)
+                .build();
+
+        Tenant tenant = Tenant.builder()
+                .id(tenantId)
+                .owner(owner)
+                .subscription(activeSub)
+                .isActive(true)
+                .build();
+
+        when(currentUserProvider.getCurrentUser()).thenReturn(owner);
+        when(planRepository.findById(planEnterprise.getId())).thenReturn(Optional.of(planEnterprise));
+        when(tenantRepository.findByOwnerId(owner.getId())).thenReturn(Optional.of(tenant));
+        when(productRepository.countByTenantId(tenantId)).thenReturn(20L);
+        when(subscriptionRepository.save(any(Subscription.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(mercadoPagoClient.updatePreapprovalStatus("preapp-old-pro", "cancelled"))
+                .thenReturn(MpPreapprovalResponse.builder().id("preapp-old-pro").status("cancelled").build());
+
+        ArgumentCaptor<MpPreapprovalRequest> reqCaptor = ArgumentCaptor.forClass(MpPreapprovalRequest.class);
+        when(mercadoPagoClient.createPreapproval(reqCaptor.capture())).thenReturn(
+                MpPreapprovalResponse.builder()
+                        .id("preapp-new-ent")
+                        .status("authorized")
+                        .build()
+        );
+
+        SubscriptionCheckoutResponse response = billingService.startCheckout(
+                SubscriptionCheckoutRequest.builder()
+                        .planId(planEnterprise.getId())
+                        .cardTokenId("tok_upgrade_999")
+                        .build()
+        );
+
+        assertEquals(planEnterprise.getId(), response.planId());
+        assertEquals("preapp-new-ent", response.mpPreapprovalId());
+        assertNotNull(reqCaptor.getValue().autoRecurring().startDate());
+        assertEquals(currentEnd, activeSub.getEndDate());
+        verify(mercadoPagoClient).updatePreapprovalStatus("preapp-old-pro", "cancelled");
     }
 }

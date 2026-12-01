@@ -10,11 +10,13 @@ import lat.nexofood.api.modules.order.domain.DeliveryType;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
 import lat.nexofood.api.modules.order.web.dto.request.OrderAssignStaffRequest;
 import lat.nexofood.api.modules.order.web.dto.request.OrderStatusUpdateRequest;
+import lat.nexofood.api.modules.order.web.dto.request.TableOrderCreateRequest;
 import lat.nexofood.api.modules.order.web.dto.response.OrderResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.web.PageableDefault;
 import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -39,14 +41,16 @@ public class OrderController {
     private final OrderService orderService;
 
     @GetMapping
-    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN)")
-    @Operation(summary = "Listar órdenes paginadas del restaurante con filtros opcionales (estado, modalidad, fechas)")
+    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).MESERO)")
+    @Operation(summary = "Listar órdenes paginadas del restaurante con filtros opcionales (estado, modalidad, fechas, búsqueda)")
     public ResponseEntity<ApiResponse<PageResponse<OrderResponse>>> getOrders(
             @PathVariable UUID tenantId,
             @RequestParam(required = false) OrderStatus status,
             @RequestParam(required = false) DeliveryType deliveryType,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) OffsetDateTime fromDate,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) OffsetDateTime toDate,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) OffsetDateTime deliveredFrom,
+            @RequestParam(required = false) String search,
             @PageableDefault(size = 20) Pageable pageable
     ) {
         PageResponse<OrderResponse> response = orderService.findByTenantPaginated(
@@ -55,6 +59,8 @@ public class OrderController {
                 deliveryType,
                 fromDate,
                 toDate,
+                deliveredFrom,
+                search,
                 pageable
         );
         return ResponseEntity.ok(
@@ -97,9 +103,26 @@ public class OrderController {
         );
     }
 
+    @PostMapping("/table")
+    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).MESERO)")
+    @Operation(summary = "Registrar un nuevo pedido para mesa en salón (DINE_IN) (OWNER, ADMIN o MESERO)")
+    public ResponseEntity<ApiResponse<OrderResponse>> createTableOrder(
+            @PathVariable UUID tenantId,
+            @Valid @RequestBody TableOrderCreateRequest request
+    ) {
+        OrderResponse response = orderService.createTableOrder(tenantId, request);
+        return ResponseEntity.status(HttpStatus.CREATED).body(
+                ApiResponse.<OrderResponse>builder()
+                        .success(true)
+                        .message("Pedido en mesa registrado exitosamente")
+                        .data(response)
+                        .build()
+        );
+    }
+
     @GetMapping("/{id}")
-    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN)")
-    @Operation(summary = "Obtener detalle de una orden del restaurante por ID (solo OWNER o ADMIN)")
+    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).MESERO)")
+    @Operation(summary = "Obtener detalle de una orden del restaurante por ID (OWNER, ADMIN o MESERO para no-delivery)")
     public ResponseEntity<ApiResponse<OrderResponse>> getOrderById(
             @PathVariable UUID tenantId,
             @PathVariable UUID id
@@ -115,8 +138,8 @@ public class OrderController {
     }
 
     @PatchMapping("/{id}/status")
-    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN)")
-    @Operation(summary = "Cambiar estado de la orden desde backoffice (solo OWNER o ADMIN)")
+    @PreAuthorize("@tenantAccess.hasAnyRole(#tenantId, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).OWNER, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).ADMIN, T(lat.nexofood.api.modules.store.domain.TenantStaffRole).MESERO)")
+    @Operation(summary = "Cambiar estado de la orden desde backoffice (OWNER, ADMIN o MESERO solo LISTO_PARA_ENTREGA → ENTREGADO)")
     public ResponseEntity<ApiResponse<OrderResponse>> updateOrderStatus(
             @PathVariable UUID tenantId,
             @PathVariable UUID id,

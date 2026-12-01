@@ -5,6 +5,8 @@ import lat.nexofood.api.common.exception.ForbiddenException;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
 import lat.nexofood.api.common.security.CurrentUserProvider;
 import lat.nexofood.api.modules.identity.domain.User;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantCustomer;
 import lat.nexofood.api.modules.store.domain.TenantCustomerId;
@@ -12,6 +14,7 @@ import lat.nexofood.api.modules.store.infrastructure.repository.TenantCustomerRe
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -25,6 +28,9 @@ public class CurrentCustomerResolver {
     private final CurrentUserProvider currentUserProvider;
     private final TenantRepository tenantRepository;
     private final TenantCustomerRepository tenantCustomerRepository;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Transactional
     public TenantCustomer resolveBySlug(String slug) {
@@ -63,7 +69,11 @@ public class CurrentCustomerResolver {
                             .isBlocked(false)
                             .totalOrders(0)
                             .build();
-                    return tenantCustomerRepository.save(newCustomer);
+                    TenantCustomer savedCustomer = tenantCustomerRepository.save(newCustomer);
+                    if (realtimeEventPublisher != null && tenant.getId() != null) {
+                        realtimeEventPublisher.publish(tenant.getId(), RealtimeTopic.CUSTOMERS, "CUSTOMER_CREATED", user.getId(), null);
+                    }
+                    return savedCustomer;
                 });
 
         if (Boolean.TRUE.equals(customer.getIsBlocked())) {
@@ -75,7 +85,7 @@ public class CurrentCustomerResolver {
     }
 
     private void validateTenantActive(Tenant tenant) {
-        if (!Boolean.TRUE.equals(tenant.getIsActive())) {
+        if (!tenant.isEffectivelyActive()) {
             throw new BadRequestException("El restaurante '" + tenant.getName() + "' no se encuentra activo actualmente");
         }
     }

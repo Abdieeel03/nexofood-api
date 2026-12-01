@@ -11,6 +11,8 @@ import lat.nexofood.api.modules.notification.application.service.NotificationSer
 import lat.nexofood.api.modules.notification.domain.NotificationActionStatus;
 import lat.nexofood.api.modules.notification.domain.NotificationType;
 import lat.nexofood.api.modules.notification.web.dto.request.InvitationActionType;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantInvitation;
 import lat.nexofood.api.modules.store.domain.TenantInvitationStatus;
@@ -39,6 +41,9 @@ public class TenantInvitationDecisionService implements NotificationInvitationRe
     private final NotificationService notificationService;
     private final TenantConnectionPreparer tenantConnectionPreparer;
     private final TenantMemberMapper tenantMemberMapper;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Autowired
     public TenantInvitationDecisionService(
@@ -124,6 +129,9 @@ public class TenantInvitationDecisionService implements NotificationInvitationRe
             }
 
             notifyOwnerOfDecision(savedInvitation, true);
+            if (realtimeEventPublisher != null && tenant != null && tenant.getId() != null) {
+                realtimeEventPublisher.publish(tenant.getId(), RealtimeTopic.MEMBERS, "INVITATION_ACCEPTED", savedInvitation.getId(), null);
+            }
             log.info("Invitación {} aceptada por usuario {} para tenant {}",
                     invitationId, recipientUserId, tenant != null ? tenant.getId() : null);
             return savedInvitation;
@@ -134,6 +142,9 @@ public class TenantInvitationDecisionService implements NotificationInvitationRe
         TenantInvitation savedInvitation = tenantInvitationRepository.save(invitation);
 
         notifyOwnerOfDecision(savedInvitation, false);
+        if (realtimeEventPublisher != null && tenant != null && tenant.getId() != null) {
+            realtimeEventPublisher.publish(tenant.getId(), RealtimeTopic.MEMBERS, "INVITATION_REJECTED", savedInvitation.getId(), null);
+        }
         log.info("Invitación {} rechazada por usuario {} para tenant {}",
                 invitationId, recipientUserId, tenant != null ? tenant.getId() : null);
         return savedInvitation;

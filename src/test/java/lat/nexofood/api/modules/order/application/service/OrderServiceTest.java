@@ -158,6 +158,9 @@ class OrderServiceTest {
                 .id(UUID.randomUUID())
                 .name("Burger Bros")
                 .slug("burger-bros")
+                .ruc("20100047218")
+                .businessName("BURGER BROS S.A.C.")
+                .allowInvoice(true)
                 .location(GeoUtils.createPoint(-12.1191, -77.0282)) // Miraflores
                 .deliveryRadiusKm(new BigDecimal("5.00"))
                 .defaultDeliveryFee(new BigDecimal("6.50"))
@@ -320,6 +323,32 @@ class OrderServiceTest {
         assertEquals(new BigDecimal("66.09"), response.total());
         assertEquals("Tocar intercomunicador 101", response.notes());
         assertEquals(9, burger.getStock());
+    }
+
+    @Test
+    @DisplayName("buildDraft: aplica envío gratis cuando el subtotal alcanza freeDeliveryMinSubtotal")
+    void buildDraftAppliesFreeDeliveryWhenThresholdReached() {
+        tenant.setFreeDeliveryMinSubtotal(new BigDecimal("59.00"));
+        tenant.setMaxDeliveryFee(new BigDecimal("12.00"));
+
+        when(productRepository.findByIdAndTenantId(burger.getId(), tenant.getId()))
+                .thenReturn(Optional.of(burger));
+
+        OrderCreateRequest request = OrderCreateRequest.builder()
+                .tenantId(tenant.getId())
+                .deliveryType(DeliveryType.DELIVERY)
+                .deliveryAddress("Av. Pardo 450, Miraflores")
+                .deliveryLatitude(-12.1210)
+                .deliveryLongitude(-77.0300)
+                .items(List.of(OrderItemRequest.builder()
+                        .productId(burger.getId())
+                        .quantity(1)
+                        .build()))
+                .build();
+
+        OrderDraft draft = orderService.buildDraft(request, null, null, null, null, null, null, customer);
+        assertEquals(new BigDecimal("0.00"), draft.deliveryFee());
+        assertEquals(new BigDecimal("59.00"), draft.total());
     }
 
     @Test
@@ -692,5 +721,95 @@ class OrderServiceTest {
         // Stock permanece en 8 (no se volvió a descontar otras 2 unidades)
         assertEquals(8, burger.getStock());
         verify(productRepository, never()).findByIdAndTenantIdForUpdate(any(), any());
+    }
+
+    @Test
+    @DisplayName("buildDraft: valida BOLETA con DNI de 8 dígitos y FACTURA con RUC 10 o 20")
+    void buildDraftValidatesBillingTypeAndDocuments() {
+        OrderCreateRequest createRequest = OrderCreateRequest.builder()
+                .tenantId(tenant.getId())
+                .deliveryType(DeliveryType.TAKEAWAY)
+                .items(List.of(OrderItemRequest.builder()
+                        .productId(burger.getId())
+                        .quantity(1)
+                        .build()))
+                .build();
+
+        when(productRepository.findByIdAndTenantId(burger.getId(), tenant.getId()))
+                .thenReturn(Optional.of(burger));
+
+        OrderDraft boletaDraft = orderService.buildDraft(
+                createRequest,
+                lat.nexofood.api.modules.order.domain.BillingType.BOLETA,
+                "12345678",
+                null,
+                customer
+        );
+        assertEquals(lat.nexofood.api.modules.order.domain.BillingType.BOLETA, boletaDraft.billingType());
+        assertEquals("12345678", boletaDraft.dni());
+        assertNull(boletaDraft.ruc());
+
+        OrderDraft facturaRuc10Draft = orderService.buildDraft(
+                createRequest,
+                lat.nexofood.api.modules.order.domain.BillingType.FACTURA,
+                null,
+                "10123456789",
+                customer
+        );
+        assertEquals(lat.nexofood.api.modules.order.domain.BillingType.FACTURA, facturaRuc10Draft.billingType());
+        assertEquals("10123456789", facturaRuc10Draft.ruc());
+        assertNull(facturaRuc10Draft.dni());
+
+        assertThrows(BadRequestException.class, () -> orderService.buildDraft(
+                createRequest,
+                lat.nexofood.api.modules.order.domain.BillingType.BOLETA,
+                "1234567",
+                null,
+                customer
+        ));
+
+        assertThrows(BadRequestException.class, () -> orderService.buildDraft(
+                createRequest,
+                lat.nexofood.api.modules.order.domain.BillingType.FACTURA,
+                null,
+                "15123456789",
+                customer
+        ));
+
+        // Nivel 0: comercio sin RUC rechaza BOLETA/FACTURA y permite pedido sin comprobante
+        Tenant level0Tenant = Tenant.builder()
+                .id(UUID.randomUUID())
+                .name("Sin Ruc Store")
+                .slug("sin-ruc-store")
+                .subscription(tenant.getSubscription())
+                .isActive(true)
+                .takeawayEnabled(true)
+                .build();
+        TenantCustomer level0Customer = TenantCustomer.builder()
+                .id(new TenantCustomerId(level0Tenant.getId(), customerUser.getId()))
+                .tenant(level0Tenant)
+                .user(customerUser)
+                .isBlocked(false)
+                .build();
+        when(productRepository.findByIdAndTenantId(burger.getId(), level0Tenant.getId()))
+                .thenReturn(Optional.of(burger));
+        OrderCreateRequest level0Request = OrderCreateRequest.builder()
+                .tenantId(level0Tenant.getId())
+                .deliveryType(DeliveryType.TAKEAWAY)
+                .items(List.of(OrderItemRequest.builder().productId(burger.getId()).quantity(1).build()))
+                .build();
+
+        assertThrows(BadRequestException.class, () -> orderService.buildDraft(
+                level0Request,
+                lat.nexofood.api.modules.order.domain.BillingType.BOLETA,
+                "12345678",
+                null,
+                level0Customer
+        ));
+
+        OrderDraft level0Draft = orderService.buildDraft(level0Request, null, level0Customer);
+        assertNull(level0Draft.billingType());
+        assertNull(level0Draft.dni());
+        assertNull(level0Draft.ruc());
     }
 }

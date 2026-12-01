@@ -26,6 +26,8 @@ import lat.nexofood.api.modules.catalog.web.mapper.ProductMapper;
 import lat.nexofood.api.modules.inventory.domain.ProductStock;
 import lat.nexofood.api.modules.inventory.infrastructure.repository.ProductStockRepository;
 import lat.nexofood.api.modules.notification.application.service.NotificationService;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import lat.nexofood.api.modules.subscription.application.service.guard.SubscriptionGuard;
@@ -57,6 +59,9 @@ public class ProductServiceImpl implements ProductService {
     private final SubscriptionGuard subscriptionGuard;
     private final NotificationService notificationService;
     private final ProductStockRepository productStockRepository;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Autowired
     public ProductServiceImpl(
@@ -154,6 +159,9 @@ public class ProductServiceImpl implements ProductService {
         if (notificationService != null) {
             notificationService.checkAndNotifyProductStock(effectiveProduct);
         }
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_CREATED", effectiveProduct.getId(), null);
+        }
         return productMapper.toResponse(effectiveProduct);
     }
 
@@ -207,6 +215,12 @@ public class ProductServiceImpl implements ProductService {
         }
         if (notificationService != null) {
             notificationService.checkAndNotifyProductStock(effectiveProduct);
+        }
+        if (realtimeEventPublisher != null) {
+            if (request.stock() != null) {
+                realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "PRODUCT_STOCK_UPDATED", effectiveProduct.getId(), null);
+            }
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_UPDATED", effectiveProduct.getId(), null);
         }
         return productMapper.toResponse(effectiveProduct);
     }
@@ -340,6 +354,9 @@ public class ProductServiceImpl implements ProductService {
 
         product.setIsAvailable(isAvailable);
         Product updated = productRepository.save(product);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_AVAILABILITY_UPDATED", productId, null);
+        }
         return productMapper.toResponse(updated);
     }
 
@@ -357,6 +374,10 @@ public class ProductServiceImpl implements ProductService {
         syncProductStockRow(effectiveProduct, tenantId);
         if (notificationService != null) {
             notificationService.checkAndNotifyProductStock(effectiveProduct);
+        }
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.INVENTORY, "PRODUCT_STOCK_UPDATED", effectiveProduct.getId(), null);
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_STOCK_UPDATED", effectiveProduct.getId(), null);
         }
         return productMapper.toResponse(effectiveProduct);
     }
@@ -385,6 +406,9 @@ public class ProductServiceImpl implements ProductService {
 
         product.setIsAvailable(false);
         productRepository.save(product);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_DELETED", productId, null);
+        }
     }
 
     private void validateSubscriptionProductLimit(UUID tenantId) {

@@ -83,7 +83,12 @@ public class CheckoutServiceImpl implements CheckoutService {
 
         OrderDraft draft = orderService.buildDraft(
                 createRequest,
+                request.billingType(),
+                request.dni(),
+                request.customerBillingName(),
                 request.ruc(),
+                request.businessName(),
+                request.fiscalAddress(),
                 customer
         );
 

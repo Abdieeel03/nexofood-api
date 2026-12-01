@@ -13,10 +13,15 @@ import lat.nexofood.api.modules.order.domain.DeliveryType;
 import lat.nexofood.api.modules.order.domain.Order;
 import lat.nexofood.api.modules.order.domain.OrderStatus;
 import lat.nexofood.api.modules.order.infrastructure.repository.OrderRepository;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.application.service.customer.CurrentCustomerResolver;
+import lat.nexofood.api.modules.store.application.service.delivery.DeliveryPriceQuote;
+import lat.nexofood.api.modules.store.application.service.delivery.DeliveryPricingService;
 import lat.nexofood.api.modules.store.domain.Tenant;
 import lat.nexofood.api.modules.store.domain.TenantCustomer;
 import lat.nexofood.api.modules.store.domain.TenantStaffRole;
+import lat.nexofood.api.modules.store.infrastructure.repository.TenantMemberRepository;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import lat.nexofood.api.modules.tracking.application.config.TrackingProperties;
 import lat.nexofood.api.modules.tracking.domain.DeliveryLocationHistory;
@@ -57,6 +62,8 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
 
     @Autowired(required = false)
     private DeliveryFeeCalculator deliveryFeeCalculator = new DeliveryFeeCalculator();
+    @Autowired(required = false)
+    private DeliveryPricingService deliveryPricingService;
     private final TrackingProperties properties;
     private final DeliveryTrackingMapper trackingMapper;
     private final CurrentUserProvider currentUserProvider;
@@ -64,6 +71,11 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
     private final CurrentCustomerResolver currentCustomerResolver;
     private final TrackingSseService trackingSseService;
     private final TrackingStreamTicketService trackingStreamTicketService;
+
+    @Autowired(required = false)
+    private TenantMemberRepository tenantMemberRepository;
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     @Value("${app.tracking.webhook.secret:dev-tracking-webhook-secret}")
     private String webhookSecret = "dev-tracking-webhook-secret";
@@ -267,6 +279,15 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
 
         DeliveryTracking savedTracking = trackingRepository.save(tracking);
 
+        if (tenantMemberRepository != null && driver != null) {
+            tenantMemberRepository.findByTenantIdAndUserIdAndIsActiveTrue(tenantId, driver.getId())
+                    .ifPresent(member -> {
+                        member.setLastKnownLocation(currentPoint);
+                        member.setLastLocationAt(now);
+                        tenantMemberRepository.save(member);
+                    });
+        }
+
         DeliveryLocationHistory historyEntry = DeliveryLocationHistory.builder()
                 .order(order)
                 .tenant(order.getTenant())
@@ -283,6 +304,9 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
                 order, savedTracking, Collections.emptyList(), true, false
         );
         broadcastIfAvailable(tenantId, orderId, response);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.TRACKING, "TRACKING_UPDATED", orderId, null);
+        }
         return response;
     }
 
@@ -378,6 +402,17 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
     @Override
     @Transactional(readOnly = true)
     public DeliveryEstimateResponse estimateDeliveryBySlug(String slug, Double latitude, Double longitude) {
+        return estimateDeliveryBySlug(slug, latitude, longitude, null);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public DeliveryEstimateResponse estimateDeliveryBySlug(
+            String slug,
+            Double latitude,
+            Double longitude,
+            BigDecimal subtotal
+    ) {
         Point customerPoint = GeoUtils.createPoint(latitude, longitude);
 
         Tenant tenant = tenantRepository.findBySlug(slug)
@@ -396,12 +431,14 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
         boolean withinCoverage = deliveryEnabled
                 && (maxRadius == null || estimate.straightDistanceKm().compareTo(maxRadius) <= 0);
 
-        DeliveryFeeCalculator calculator = deliveryFeeCalculator != null
-                ? deliveryFeeCalculator
-                : new DeliveryFeeCalculator();
-        BigDecimal deliveryFee = calculator.calculateFee(
-                tenant.getDefaultDeliveryFee(),
-                estimate.estimatedRouteDistanceKm()
+        DeliveryPricingService pricing = deliveryPricingService != null
+                ? deliveryPricingService
+                : new DeliveryPricingService(deliveryFeeCalculator != null ? deliveryFeeCalculator : new DeliveryFeeCalculator());
+        DeliveryPriceQuote quote = pricing.quote(
+                tenant,
+                DeliveryType.DELIVERY,
+                estimate.estimatedRouteDistanceKm(),
+                subtotal
         );
 
         String message;
@@ -425,7 +462,13 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
                 .maxDeliveryRadiusKm(maxRadius)
                 .straightDistanceKm(estimate.straightDistanceKm())
                 .estimatedRouteDistanceKm(estimate.estimatedRouteDistanceKm())
-                .deliveryFee(deliveryFee)
+                .deliveryFee(quote.deliveryFee())
+                .originalDeliveryFee(quote.originalDeliveryFee())
+                .freeDeliveryApplied(quote.freeDeliveryApplied())
+                .cappedByMaxFee(quote.cappedByMaxFee())
+                .freeDeliveryMinSubtotal(quote.freeDeliveryMinSubtotal())
+                .maxDeliveryFee(quote.maxDeliveryFee())
+                .amountForFreeDelivery(quote.amountForFreeDelivery())
                 .estimatedDeliveryMinutes(withinCoverage ? estimate.estimatedMinutes() : null)
                 .minMinutes(withinCoverage ? estimate.minMinutes() : null)
                 .maxMinutes(withinCoverage ? estimate.maxMinutes() : null)
@@ -475,6 +518,9 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
                 order, savedTracking, Collections.emptyList(), true, false
         );
         broadcastIfAvailable(tenant.getId(), order.getId(), response);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenant.getId(), RealtimeTopic.TRACKING, "TRACKING_STARTED", order.getId(), null);
+        }
     }
 
     @Override
@@ -494,6 +540,9 @@ public class DeliveryTrackingServiceImpl implements DeliveryTrackingService {
                             order, savedTracking, Collections.emptyList(), false, false
                     );
                     broadcastIfAvailable(order.getTenant().getId(), order.getId(), response);
+                    if (realtimeEventPublisher != null) {
+                        realtimeEventPublisher.publish(order.getTenant().getId(), RealtimeTopic.TRACKING, "TRACKING_CLOSED", order.getId(), null);
+                    }
                 });
     }
 

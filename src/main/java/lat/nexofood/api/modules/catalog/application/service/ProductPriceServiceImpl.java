@@ -12,6 +12,8 @@ import lat.nexofood.api.modules.catalog.infrastructure.repository.ProductReposit
 import lat.nexofood.api.modules.catalog.web.dto.request.ProductPriceRequest;
 import lat.nexofood.api.modules.catalog.web.dto.response.ProductPriceResponse;
 import lat.nexofood.api.modules.catalog.web.mapper.ProductPriceMapper;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.stereotype.Service;
@@ -36,6 +38,9 @@ public class ProductPriceServiceImpl implements ProductPriceService {
     private final ProductRepository productRepository;
     private final ProductPriceMapper productPriceMapper;
     private final SecurityAuditLogger securityAuditLogger;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     public ProductPriceServiceImpl(
             ProductPriceRepository productPriceRepository,
@@ -123,6 +128,9 @@ public class ProductPriceServiceImpl implements ProductPriceService {
                 productId.toString(),
                 "Creación de regla de precio '" + saved.getName() + "' con monto=" + saved.getPrice()
         );
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_PRICE_CREATED", saved.getId(), null);
+        }
         return productPriceMapper.toResponse(saved);
     }
 
@@ -181,6 +189,9 @@ public class ProductPriceServiceImpl implements ProductPriceService {
                 priceId.toString(),
                 "Actualización de precio en producto " + productId + " de " + previousAmount + " a " + updated.getPrice()
         );
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_PRICE_UPDATED", priceId, null);
+        }
         return productPriceMapper.toResponse(updated);
     }
 
@@ -207,6 +218,9 @@ public class ProductPriceServiceImpl implements ProductPriceService {
                 priceId.toString(),
                 "Eliminación de regla de precio '" + price.getName() + "' en producto " + productId
         );
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(tenantId, RealtimeTopic.CATALOG, "PRODUCT_PRICE_DELETED", priceId, null);
+        }
     }
 
     @Override

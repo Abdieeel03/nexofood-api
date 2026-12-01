@@ -288,6 +288,27 @@ class DeliveryTrackingServiceTest {
         assertFalse(outside.withinCoverage());
         assertNull(outside.estimatedDeliveryMinutes());
         assertTrue(outside.message().contains("fuera de la zona de cobertura"));
+
+        // Con tope máximo y umbral de envío gratis
+        tenant.setMaxDeliveryFee(new BigDecimal("8.00"));
+        tenant.setFreeDeliveryMinSubtotal(new BigDecimal("50.00"));
+
+        DeliveryEstimateResponse capped = trackingService.estimateDeliveryBySlug(
+                "burger-bros", -12.1040, -77.0315, new BigDecimal("35.00")
+        );
+        assertEquals(new BigDecimal("8.00"), capped.deliveryFee());
+        assertEquals(new BigDecimal("8.00"), capped.originalDeliveryFee());
+        assertTrue(capped.cappedByMaxFee());
+        assertFalse(capped.freeDeliveryApplied());
+        assertEquals(new BigDecimal("15.00"), capped.amountForFreeDelivery());
+
+        DeliveryEstimateResponse freeDelivery = trackingService.estimateDeliveryBySlug(
+                "burger-bros", -12.1040, -77.0315, new BigDecimal("50.00")
+        );
+        assertEquals(new BigDecimal("0.00"), freeDelivery.deliveryFee());
+        assertEquals(new BigDecimal("8.00"), freeDelivery.originalDeliveryFee());
+        assertTrue(freeDelivery.freeDeliveryApplied());
+        assertEquals(new BigDecimal("0.00"), freeDelivery.amountForFreeDelivery());
     }
 
     @Test

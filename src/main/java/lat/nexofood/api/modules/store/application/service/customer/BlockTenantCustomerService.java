@@ -3,6 +3,8 @@ package lat.nexofood.api.modules.store.application.service.customer;
 import lat.nexofood.api.common.audit.AuditAction;
 import lat.nexofood.api.common.audit.SecurityAuditLogger;
 import lat.nexofood.api.common.exception.ResourceNotFoundException;
+import lat.nexofood.api.modules.realtime.application.service.TenantRealtimeEventPublisher;
+import lat.nexofood.api.modules.realtime.domain.RealtimeTopic;
 import lat.nexofood.api.modules.store.application.usecase.customer.BlockTenantCustomerUseCase;
 import lat.nexofood.api.modules.store.domain.TenantCustomer;
 import lat.nexofood.api.modules.store.domain.TenantCustomerId;
@@ -23,6 +25,9 @@ public class BlockTenantCustomerService implements BlockTenantCustomerUseCase {
     private final TenantCustomerRepository tenantCustomerRepository;
     private final TenantCustomerMapper tenantCustomerMapper;
     private final SecurityAuditLogger securityAuditLogger;
+
+    @Autowired(required = false)
+    private TenantRealtimeEventPublisher realtimeEventPublisher;
 
     public BlockTenantCustomerService(
             TenantCustomerRepository tenantCustomerRepository,
@@ -57,6 +62,15 @@ public class BlockTenantCustomerService implements BlockTenantCustomerUseCase {
                 isBlocked ? "Cliente bloqueado en el restaurante" : "Cliente desbloqueado en el restaurante"
         );
         log.info("Cliente {} {} en tenant {}", customerId, isBlocked ? "bloqueado" : "desbloqueado", tenantId);
+        if (realtimeEventPublisher != null) {
+            realtimeEventPublisher.publish(
+                    tenantId,
+                    RealtimeTopic.CUSTOMERS,
+                    isBlocked ? "CUSTOMER_BLOCKED" : "CUSTOMER_UNBLOCKED",
+                    customerId,
+                    null
+            );
+        }
         return tenantCustomerMapper.toResponse(updated);
     }
 }

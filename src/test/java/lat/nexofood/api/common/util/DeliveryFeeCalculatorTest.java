@@ -36,4 +36,26 @@ class DeliveryFeeCalculatorTest {
         assertEquals(new BigDecimal("5.00"), calculator.calculateFee(new BigDecimal("5"), -3.2));
         assertEquals(new BigDecimal("11.00"), calculator.calculateFee(new BigDecimal("5.00"), 3.0));
     }
+
+    @Test
+    @DisplayName("Aplica tope máximo cuando la tarifa calculada lo supera")
+    void capsFeeAtMaxDeliveryFeeWhenExceeded() {
+        BigDecimal capped = DeliveryFeeCalculator.calculate(
+                new BigDecimal("5.00"),
+                new BigDecimal("10.00"),
+                new BigDecimal("1.50"),
+                new BigDecimal("12.00")
+        );
+        // 5.00 + (10.00 * 1.50) = 20.00 -> tope 12.00
+        assertEquals(new BigDecimal("12.00"), capped);
+
+        BigDecimal uncapped = DeliveryFeeCalculator.calculate(
+                new BigDecimal("5.00"),
+                new BigDecimal("2.00"),
+                new BigDecimal("1.50"),
+                new BigDecimal("12.00")
+        );
+        // 5.00 + 3.00 = 8.00 < 12.00 -> 8.00
+        assertEquals(new BigDecimal("8.00"), uncapped);
+    }
 }

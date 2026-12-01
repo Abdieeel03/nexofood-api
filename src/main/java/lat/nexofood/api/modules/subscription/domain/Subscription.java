@@ -19,6 +19,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.ToString;
+import org.hibernate.annotations.ColumnDefault;
 import org.hibernate.annotations.UuidGenerator;
 
 import java.time.OffsetDateTime;
@@ -72,4 +73,9 @@ public class Subscription extends BaseEntity {
     @Column(name = "cancel_at_period_end", nullable = false)
     @Builder.Default
     private Boolean cancelAtPeriodEnd = false;
+
+    @Column(name = "trial_used", nullable = false)
+    @ColumnDefault("false")
+    @Builder.Default
+    private Boolean trialUsed = false;
 }

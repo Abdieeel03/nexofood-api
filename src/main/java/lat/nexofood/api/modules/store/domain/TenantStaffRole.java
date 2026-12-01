@@ -4,5 +4,6 @@ public enum TenantStaffRole {
     OWNER,
     ADMIN,
     COCINERO,
-    REPARTIDOR
+    REPARTIDOR,
+    MESERO
 }

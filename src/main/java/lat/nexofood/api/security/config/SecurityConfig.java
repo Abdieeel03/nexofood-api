@@ -162,6 +162,8 @@ public class SecurityConfig {
                                 "/api/v1/tenants/*/tracking/stream",
                                 "/api/v1/store/*/orders/*/tracking/stream"
                         ).permitAll()
+                        // WebSocket: autenticación estricta mediante ticket efímero de un solo uso en el HandshakeInterceptor
+                        .requestMatchers("/api/v1/ws/**").permitAll()
                         .anyRequest().authenticated()
                 );
 
