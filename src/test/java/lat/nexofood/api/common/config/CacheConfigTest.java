@@ -20,10 +20,16 @@ class CacheConfigTest {
         Cache menuCache = cacheManager.getCache(CacheConfig.CACHE_STOREFRONT_MENU);
         Cache catCache = cacheManager.getCache(CacheConfig.CACHE_STOREFRONT_CATEGORIES);
         Cache planCache = cacheManager.getCache(CacheConfig.CACHE_SUBSCRIPTION_PLANS);
+        Cache authUserCache = cacheManager.getCache(CacheConfig.CACHE_AUTH_USER_DETAILS);
+        Cache tenantRoleCache = cacheManager.getCache(CacheConfig.CACHE_TENANT_ACCESS_ROLE);
+        Cache tenantSlugCache = cacheManager.getCache(CacheConfig.CACHE_TENANT_ID_BY_SLUG);
 
         assertThat(menuCache).isNotNull();
         assertThat(catCache).isNotNull();
         assertThat(planCache).isNotNull();
+        assertThat(authUserCache).isNotNull();
+        assertThat(tenantRoleCache).isNotNull();
+        assertThat(tenantSlugCache).isNotNull();
 
         // Verificar comportamiento básico de inserción, recuperación y desalojo
         menuCache.put("pizzeria-don-tito", "mock-menu-data");

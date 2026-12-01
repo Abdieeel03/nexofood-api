@@ -6,6 +6,7 @@ import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.userdetails.UserDetails;
 
+import java.time.OffsetDateTime;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
@@ -17,7 +18,7 @@ public class CustomUserDetails implements UserDetails {
     private final String username;
     private final String password;
     private final boolean enabled;
-    private final boolean accountNonLocked;
+    private final OffsetDateTime lockedUntil;
     private final int tokenVersion;
     private final Collection<? extends GrantedAuthority> authorities;
 
@@ -26,7 +27,7 @@ public class CustomUserDetails implements UserDetails {
         this.username = user.getEmail();
         this.password = user.getPasswordHash();
         this.enabled = Boolean.TRUE.equals(user.getIsActive()) && user.getDeletedAt() == null;
-        this.accountNonLocked = !user.isAccountLocked();
+        this.lockedUntil = user.getLockedUntil();
         this.tokenVersion = user.getTokenVersion() != null ? user.getTokenVersion() : 0;
         String roleName = user.getSystemRole() != null ? user.getSystemRole().name() : "USER";
         this.authorities = List.of(new SimpleGrantedAuthority("ROLE_" + roleName));
@@ -54,7 +55,7 @@ public class CustomUserDetails implements UserDetails {
 
     @Override
     public boolean isAccountNonLocked() {
-        return accountNonLocked;
+        return lockedUntil == null || !lockedUntil.isAfter(OffsetDateTime.now());
     }
 
     @Override

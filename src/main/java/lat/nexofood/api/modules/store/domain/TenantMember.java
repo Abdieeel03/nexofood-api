@@ -2,6 +2,7 @@ package lat.nexofood.api.modules.store.domain;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityListeners;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.FetchType;
@@ -12,6 +13,7 @@ import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
 import lat.nexofood.api.common.model.BaseEntity;
+import lat.nexofood.api.common.security.SecurityCacheEntityListener;
 import lat.nexofood.api.modules.identity.domain.User;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -27,6 +29,7 @@ import java.time.OffsetDateTime;
 import java.util.UUID;
 
 @Entity
+@EntityListeners(SecurityCacheEntityListener.class)
 @Table(
         name = "tenant_members",
         uniqueConstraints = {

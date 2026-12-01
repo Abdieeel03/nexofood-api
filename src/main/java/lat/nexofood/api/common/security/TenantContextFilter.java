@@ -4,10 +4,13 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import lat.nexofood.api.common.config.CacheConfig;
 import lat.nexofood.api.modules.store.infrastructure.repository.TenantRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NonNull;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
@@ -33,9 +36,19 @@ public class TenantContextFilter extends OncePerRequestFilter {
     );
 
     private final TenantRepository tenantRepository;
+    private final CacheManager cacheManager;
 
-    public TenantContextFilter(@Autowired(required = false) TenantRepository tenantRepository) {
+    public TenantContextFilter(TenantRepository tenantRepository) {
+        this(tenantRepository, null);
+    }
+
+    @Autowired
+    public TenantContextFilter(
+            @Autowired(required = false) TenantRepository tenantRepository,
+            @Autowired(required = false) CacheManager cacheManager
+    ) {
         this.tenantRepository = tenantRepository;
+        this.cacheManager = cacheManager;
     }
 
     @Override
@@ -74,9 +87,20 @@ public class TenantContextFilter extends OncePerRequestFilter {
         Matcher slugMatcher = STORE_SLUG_PATH_PATTERN.matcher(uri);
         if (slugMatcher.matches() && tenantRepository != null) {
             String slug = slugMatcher.group(1);
-            return tenantRepository.findBySlug(slug)
+            Cache slugCache = cacheManager != null ? cacheManager.getCache(CacheConfig.CACHE_TENANT_ID_BY_SLUG) : null;
+            if (slugCache != null) {
+                UUID cachedId = slugCache.get(slug, UUID.class);
+                if (cachedId != null) {
+                    return cachedId;
+                }
+            }
+            UUID resolvedId = tenantRepository.findBySlug(slug)
                     .map(t -> t.getId())
                     .orElse(null);
+            if (resolvedId != null && slugCache != null) {
+                slugCache.put(slug, resolvedId);
+            }
+            return resolvedId;
         }
 
         return null;

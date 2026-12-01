@@ -2,12 +2,14 @@ package lat.nexofood.api.modules.identity.domain;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityListeners;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import lat.nexofood.api.common.model.BaseEntity;
+import lat.nexofood.api.common.security.SecurityCacheEntityListener;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.EqualsAndHashCode;
@@ -21,6 +23,7 @@ import java.time.OffsetDateTime;
 import java.util.UUID;
 
 @Entity
+@EntityListeners(SecurityCacheEntityListener.class)
 @Table(name = "users")
 @Getter
 @Setter
