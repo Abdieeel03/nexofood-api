@@ -1461,10 +1461,10 @@ Módulo de monetización SaaS que administra los planes comerciales de NexoFood 
 
 #### POST `/api/v1/subscriptions`
 
-> Inicia una nueva suscripción en período de prueba (`TRIAL`) para el usuario autenticado por `billingCycleDays` días.
+> Inicia una nueva suscripción en período de prueba (`TRIAL`) para el usuario autenticado por `trialDays` días **sin requerir método de pago**, siempre que el plan tenga `trialDays > 0` y el usuario no haya usado un período de prueba anteriormente.
 
 **Autenticación:** Requerida (`Bearer <token>`)  
-**Rol requerido:** Cualquiera autenticado sin suscripción `TRIAL`/`ACTIVE` vigente  
+**Rol requerido:** Cualquiera autenticado sin suscripción vigente ni trial previo utilizado  
 **Content-Type:** `application/json`
 
 ##### 📥 Request
@@ -1473,7 +1473,9 @@ Módulo de monetización SaaS que administra los planes comerciales de NexoFood 
 
 | Campo | Tipo | Requerido | Validación | Descripción |
 | --- | --- | --- | --- | --- |
-| `planId` | UUID | Sí | `@NotNull`, plan activo existente | ID del plan SaaS elegido |
+| `planId` | UUID | Sí | `@NotNull`, plan activo con `trialDays > 0` | ID del plan SaaS elegido |
+| `cardTokenId` | string | No | Opcional (no requerido para planes con trial) | Token de tarjeta (ignorado en el inicio de trial sin pago) |
+| `payerEmail` | string | No | `@Email` | Correo electrónico opcional del pagador |
 
 **Ejemplo de request:**
 ```json
@@ -1488,7 +1490,7 @@ Módulo de monetización SaaS que administra los planes comerciales de NexoFood 
 ```json
 {
   "success": true,
-  "message": "Suscripción iniciada exitosamente",
+  "message": "Suscripción de prueba iniciada exitosamente",
   "data": {
     "id": "d1a2c3d4-e5f6-7890-abcd-ef1234567890",
     "plan": {
@@ -1496,6 +1498,7 @@ Módulo de monetización SaaS que administra los planes comerciales de NexoFood 
       "name": "Plan Emprendedor",
       "price": 59.90,
       "billingCycleDays": 30,
+      "trialDays": 14,
       "maxProducts": 50,
       "isActive": true,
       "createdAt": "2026-10-22T00:00:00Z",
@@ -1504,7 +1507,7 @@ Módulo de monetización SaaS que administra los planes comerciales de NexoFood 
     "userId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
     "status": "TRIAL",
     "startDate": "2026-11-18T14:00:00Z",
-    "endDate": "2026-12-18T14:00:00Z",
+    "endDate": "2026-12-02T14:00:00Z",
     "mpPreapprovalId": null,
     "mpPreapprovalStatus": null,
     "cancelAtPeriodEnd": false,
@@ -1692,9 +1695,10 @@ Módulo de monetización SaaS que administra los planes comerciales de NexoFood 
 
 > **📝 Notas para el Frontend (Subscription):**
 > - Todos los IDs son **UUID** (strings de 36 caracteres) y las fechas siguen **ISO 8601**.
+> - Si el plan tiene `trialDays > 0` y el usuario nunca usó un trial, iniciar el período de prueba con `POST /api/v1/subscriptions` enviando solo `planId` (**no requiere método de pago**). Para planes sin trial (`trialDays == 0`) o para activar el cobro recurrente con tarjeta/Mercado Pago, usar `POST /api/v1/subscriptions/checkout`.
 > - Antes de crear un restaurante (`POST /api/v1/tenants`), el usuario debe iniciar un trial (`POST /api/v1/subscriptions`) o completar un checkout (`POST /api/v1/subscriptions/checkout`).
 > - Al regresar de Mercado Pago a `/dashboard/subscription/result`, llamar a `POST /api/v1/subscriptions/me/sync` para confirmar la activación sin depender del retraso del webhook.
-> - Si `cancelAtPeriodEnd === true` con `status === "ACTIVE"`, mostrar un aviso indicando hasta qué fecha (`endDate`) permanecerá activo el restaurante.
+> - Si `cancelAtPeriodEnd === true` con `status === "ACTIVE"` o `"TRIAL"`, mostrar un aviso indicando hasta qué fecha (`endDate`) permanecerá activo el restaurante.
 
 ---
 
@@ -3992,6 +3996,9 @@ Retorna el `TenantResponse` actualizado con `"storefrontStyle": "MINIMALIST"`.
         "description": "Doble carne Angus con cheddar y tocino",
         "price": 24.90,
         "basePrice": 24.90,
+        "cost": 10.00,
+        "margin": 11.10,
+        "marginPercentage": 52.61,
         "prices": [
           {
             "id": "99999999-8888-7777-6666-555555555555",
@@ -4074,6 +4081,9 @@ Retorna el `TenantResponse` actualizado con `"storefrontStyle": "MINIMALIST"`.
     "description": "Doble carne Angus con cheddar y tocino",
     "price": 24.90,
     "basePrice": 24.90,
+    "cost": 10.00,
+    "margin": 11.10,
+    "marginPercentage": 52.61,
     "prices": [],
     "imageUrl": "https://storage.nexofood.lat/products/doble-queso.png",
     "stock": 25,
@@ -4158,6 +4168,9 @@ Retorna el `TenantResponse` actualizado con `"storefrontStyle": "MINIMALIST"`.
     "description": "Doble carne Angus con cheddar y tocino",
     "price": 24.90,
     "basePrice": 24.90,
+    "cost": 10.00,
+    "margin": 11.10,
+    "marginPercentage": 52.61,
     "prices": [],
     "imageUrl": "https://storage.nexofood.lat/products/doble-queso.png",
     "stock": 25,
@@ -4215,6 +4228,9 @@ Retorna el `TenantResponse` actualizado con `"storefrontStyle": "MINIMALIST"`.
     "description": "Doble carne Angus, cheddar y salsa especial",
     "price": 26.90,
     "basePrice": 26.90,
+    "cost": 10.00,
+    "margin": 12.80,
+    "marginPercentage": 56.14,
     "prices": [],
     "imageUrl": "https://storage.nexofood.lat/products/doble-queso.png",
     "stock": 25,
@@ -7527,6 +7543,8 @@ Módulo encargado de registrar los gastos del restaurante (`tenant_expenses` con
 | Campo | Tipo | Requerido | Validación | Descripción |
 | --- | --- | --- | --- | --- |
 | `planId` | UUID | Sí | `@NotNull` | ID del plan SaaS elegido |
+| `cardTokenId` | string | No | Opcional | Token de tarjeta (no requerido para iniciar trial cuando `trialDays > 0`) |
+| `payerEmail` | string | No | `@Email` | Correo electrónico opcional del pagador |
 
 ### 📤 DTO: SubscriptionPlanResponse
 
@@ -7536,6 +7554,7 @@ Módulo encargado de registrar los gastos del restaurante (`tenant_expenses` con
 | `name` | string | No | Nombre del plan |
 | `price` | BigDecimal | No | Precio del plan |
 | `billingCycleDays` | integer | No | Días de vigencia por ciclo |
+| `trialDays` | integer | No | Días de prueba gratuita (`0` si no incluye trial) |
 | `maxProducts` | integer | Sí | Límite máximo de productos (`null` = ilimitado) |
 | `isActive` | boolean | No | Si está disponible para contratación |
 | `createdAt` | string | No | ISO 8601 |
@@ -7908,6 +7927,8 @@ Módulo encargado de registrar los gastos del restaurante (`tenant_expenses` con
 | `price` | BigDecimal | No | Precio efectivo vigente |
 | `basePrice` | BigDecimal | No | Precio base |
 | `cost` | BigDecimal | No | Costo unitario del producto (solo backoffice; nunca expuesto en storefront) |
+| `margin` | BigDecimal | No | Margen neto unitario (`netPrice - cost`) con `RoundingMode.HALF_UP` a 2 decimales, descontando el impuesto activo si `taxInclusive` es `true` |
+| `marginPercentage` | BigDecimal | No | Porcentaje de margen neto (`(margin * 100) / netPrice`) con `RoundingMode.HALF_UP` a 2 decimales (`0.00` si `netPrice <= 0`) |
 | `prices` | `List<ProductPriceResponse>` | No | Reglas de precios configuradas |
 | `imageUrl` | string | Sí | Imagen |
 | `stock` | integer | No | Unidades en stock |
