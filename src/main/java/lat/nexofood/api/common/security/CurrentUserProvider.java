@@ -5,6 +5,7 @@ import lat.nexofood.api.common.exception.UnauthorizedException;
 import lat.nexofood.api.modules.identity.domain.User;
 import lat.nexofood.api.modules.identity.domain.UserSystemRole;
 import lat.nexofood.api.modules.identity.infrastructure.repository.UserRepository;
+import lat.nexofood.api.security.custom.CustomUserDetails;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.Authentication;
@@ -44,10 +45,29 @@ public class CurrentUserProvider {
     }
 
     public UUID getCurrentUserId() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null
+                && auth.isAuthenticated()
+                && !(auth instanceof AnonymousAuthenticationToken)
+                && auth.getPrincipal() instanceof CustomUserDetails details
+                && details.getUserId() != null) {
+            if (!details.isEnabled() || !details.isAccountNonLocked()) {
+                throw new UnauthorizedException(ErrorMessages.USER_INACTIVE);
+            }
+            return details.getUserId();
+        }
         return getCurrentUser().getId();
     }
 
     public boolean isSuperAdmin() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null
+                && auth.isAuthenticated()
+                && !(auth instanceof AnonymousAuthenticationToken)
+                && auth.getPrincipal() instanceof CustomUserDetails details) {
+            return details.isEnabled() && details.getAuthorities().stream()
+                    .anyMatch(a -> "ROLE_SUPERADMIN".equals(a.getAuthority()));
+        }
         return getCurrentEmailOptional()
                 .flatMap(userRepository::findByEmail)
                 .map(user -> user.getSystemRole() == UserSystemRole.SUPERADMIN)

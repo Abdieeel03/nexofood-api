@@ -10,6 +10,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.security.SecureRandom;
 import java.time.Instant;
@@ -36,6 +37,7 @@ public class RealtimeTicketService {
     @Value("${app.realtime.ws.ticket-ttl-seconds:60}")
     private long ticketTtlSeconds = 60L;
 
+    @Transactional(readOnly = true)
     public RealtimeTicketResponse issueTicket(UUID tenantId) {
         if (tenantId == null) {
             throw new IllegalArgumentException("El tenantId es obligatorio para emitir un ticket WebSocket");

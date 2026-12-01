@@ -19,9 +19,15 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.HexFormat;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Filtro HTTP que aplica Rate Limiting (Bucket4j) sobre los endpoints críticos de autenticación:
@@ -32,6 +38,12 @@ import java.util.regex.Pattern;
 @Component
 public class AuthRateLimitFilter extends OncePerRequestFilter {
 
+    public static final String HEADER_BFF_CLIENT_IP = "X-Bff-Client-Ip";
+    public static final String HEADER_BFF_TIMESTAMP = "X-Bff-Timestamp";
+    public static final String HEADER_BFF_SIGNATURE = "X-Bff-Signature";
+    private static final long MAX_SIGNATURE_SKEW_SECONDS = 60L;
+    private static final int MAX_IP_LENGTH = 64;
+
     private static final Pattern GLOBAL_AUTH_PATTERN = Pattern.compile("^/api/v1/auth/(login|register|refresh)$");
     private static final Pattern STORE_AUTH_PATTERN = Pattern.compile("^/api/v1/store/[^/]+/auth/(login|register)$");
 
@@ -40,6 +52,9 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
 
     @Value("${app.security.rate-limit.enabled:true}")
     private boolean enabled = true;
+
+    @Value("${app.security.bff-trust-secret:}")
+    private String bffTrustSecret = "";
 
     @Autowired
     public AuthRateLimitFilter(AuthRateLimitService rateLimitService) {
@@ -50,6 +65,11 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
     public AuthRateLimitFilter(AuthRateLimitService rateLimitService, boolean enabled) {
         this(rateLimitService);
         this.enabled = enabled;
+    }
+
+    public AuthRateLimitFilter(AuthRateLimitService rateLimitService, boolean enabled, String bffTrustSecret) {
+        this(rateLimitService, enabled);
+        this.bffTrustSecret = bffTrustSecret != null ? bffTrustSecret : "";
     }
 
     @Override
@@ -112,6 +132,10 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
     }
 
     private String extractClientIp(HttpServletRequest request) {
+        String verifiedBffIp = extractVerifiedBffClientIp(request);
+        if (verifiedBffIp != null) {
+            return verifiedBffIp;
+        }
         String cfConnectingIp = request.getHeader("CF-Connecting-IP");
         if (cfConnectingIp != null && !cfConnectingIp.isBlank()) {
             return cfConnectingIp.trim();
@@ -122,5 +146,49 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
         }
         String remoteAddr = request.getRemoteAddr();
         return (remoteAddr != null && !remoteAddr.isBlank()) ? remoteAddr : "unknown";
+    }
+
+    private String extractVerifiedBffClientIp(HttpServletRequest request) {
+        String secret = bffTrustSecret != null ? bffTrustSecret.trim() : "";
+        if (secret.isEmpty()) {
+            return null;
+        }
+        String clientIp = request.getHeader(HEADER_BFF_CLIENT_IP);
+        String timestampStr = request.getHeader(HEADER_BFF_TIMESTAMP);
+        String signatureHex = request.getHeader(HEADER_BFF_SIGNATURE);
+        if (clientIp == null || timestampStr == null || signatureHex == null) {
+            return null;
+        }
+        String trimmedIp = clientIp.trim();
+        String trimmedTs = timestampStr.trim();
+        String trimmedSig = signatureHex.trim();
+        if (trimmedIp.isEmpty() || trimmedIp.length() > MAX_IP_LENGTH || trimmedTs.isEmpty() || trimmedSig.isEmpty()) {
+            return null;
+        }
+
+        long timestamp;
+        try {
+            timestamp = Long.parseLong(trimmedTs);
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+
+        long now = Instant.now().getEpochSecond();
+        if (Math.abs(now - timestamp) > MAX_SIGNATURE_SKEW_SECONDS) {
+            return null;
+        }
+
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] expected = mac.doFinal((trimmedTs + ":" + trimmedIp).getBytes(StandardCharsets.UTF_8));
+            byte[] provided = HexFormat.of().parseHex(trimmedSig.toLowerCase());
+            if (MessageDigest.isEqual(expected, provided)) {
+                return trimmedIp;
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+        return null;
     }
 }

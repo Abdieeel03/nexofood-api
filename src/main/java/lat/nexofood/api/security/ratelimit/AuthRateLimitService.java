@@ -1,5 +1,7 @@
 package lat.nexofood.api.security.ratelimit;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.bucket4j.Bandwidth;
 import io.github.bucket4j.Bucket;
 import io.github.bucket4j.ConsumptionProbe;
@@ -7,23 +9,29 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Servicio de limitación de tasa (Rate Limiting) basado en Bucket4j (algoritmo Token Bucket)
- * para proteger los endpoints de autenticación contra ataques de fuerza bruta y enumeración.
+ * con almacenamiento acotado en Caffeine para proteger contra ataques de fuerza bruta,
+ * enumeración e inundación de memoria (OOM) por rotación masiva de IPs.
  */
 @Service
 public class AuthRateLimitService {
 
-    private final Map<String, Bucket> buckets = new ConcurrentHashMap<>();
+    private static final long MAX_TRACKED_BUCKETS = 50_000L;
+    private static final long BUCKET_IDLE_EXPIRATION_MINUTES = 15L;
 
-    @Value("${app.security.rate-limit.capacity:10}")
-    private int capacity = 10;
+    private final Cache<String, Bucket> buckets = Caffeine.newBuilder()
+            .maximumSize(MAX_TRACKED_BUCKETS)
+            .expireAfterAccess(BUCKET_IDLE_EXPIRATION_MINUTES, TimeUnit.MINUTES)
+            .build();
 
-    @Value("${app.security.rate-limit.refresh-capacity:120}")
-    private int refreshCapacity = 120;
+    @Value("${app.security.rate-limit.capacity:20}")
+    private int capacity = 20;
+
+    @Value("${app.security.rate-limit.refresh-capacity:240}")
+    private int refreshCapacity = 240;
 
     @Value("${app.security.rate-limit.refill-seconds:60}")
     private long refillSeconds = 60L;
@@ -44,7 +52,7 @@ public class AuthRateLimitService {
     }
 
     public Bucket resolveBucket(String key) {
-        return buckets.computeIfAbsent(key, this::newBucket);
+        return buckets.get(key, this::newBucket);
     }
 
     public ConsumptionProbe tryConsume(String key) {
@@ -52,7 +60,7 @@ public class AuthRateLimitService {
     }
 
     public void clearAll() {
-        buckets.clear();
+        buckets.invalidateAll();
     }
 
     public int getCapacity() {
